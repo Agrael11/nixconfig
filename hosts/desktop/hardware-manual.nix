@@ -77,7 +77,8 @@
   hardware.graphics.enable32Bit = true;
   hardware.nvidia.open = true;
 
-  boot.kernelPackages = pkgs-unstable.linuxPackages_latest;
+  boot.kernelPackages = pkgs.linuxPackages_latest;
+  
   boot.kernelParams = [ "intel_iommu=on" "quiet" "nvidia-drm.fbdev=1" "simpledrm=0" "pci=realloc" "pci=assign-busses" ];
   boot.kernelModules = [ "sc0710" "i2c-dev" "i2c-piix4" "i2c-i801" ];
 
