@@ -36,6 +36,9 @@
       splashImage = ../../assets/background-stylish.jpg;
       customResolution = "1920x1080";  # Optional: Set a custom resolution
     };
+
+
+    kernel.sysctl."kernel.split_lock_mitigate" = 0;
   };
 
   fileSystems."/media/retro-shares" = {

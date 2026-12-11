@@ -18,6 +18,8 @@
       splashImage = ../../assets/background-stylish2.jpg;
       customResolution = "3840x2160";  # Optional: Set a custom resolution
     };
+
+    kernel.sysctl."kernel.split_lock_mitigate" = 0;
   };
 
     services.udev.extraRules = ''
