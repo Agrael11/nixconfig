@@ -1,4 +1,4 @@
-{ ... }: {
+{ pkgs, ... }: {
   imports = [
     ./home.nix
     ../../modules/overrides/retroarch.nix
@@ -29,4 +29,15 @@
     ../../modules/gui/services/sunshine.nix
     ../../modules/gui/services/teamviewer.nix
   ];
+
+  # Apply the NVIDIA workaround only to OBS on this host.
+  programs.obs-studio.package = pkgs.symlinkJoin {
+    name = "obs-studio-nvidia";
+    paths = [ pkgs.obs-studio ];
+    nativeBuildInputs = [ pkgs.makeWrapper ];
+    postBuild = ''
+      wrapProgram "$out/bin/obs" --set __NV_DISABLE_EXPLICIT_SYNC 1
+    '';
+    inherit (pkgs.obs-studio) meta;
+  };
 }
