@@ -32,7 +32,7 @@ let
       SensorLabels = lib.optionalAttrs (w.role == "gpu" || w.role == "gpu-temperature") (
         builtins.listToAttrs (lib.imap0 (i: gpu: {
           name = "${gpu}/${if w.role == "gpu" then "usage" else "temperature"}";
-          value = if i == 0 then "NVIDIA GPU" else "Intel GPU";
+          value = cfg.gpuSensorLabels.${gpu} or (if i == 0 then "NVIDIA GPU" else "Intel GPU");
         }) cfg.gpuSensors)
       );
       Sensors = if w.role == "gpu" then {

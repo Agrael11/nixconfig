@@ -27,6 +27,7 @@ in {
     host = lib.mkOption { type = lib.types.enum [ "desktop" "laptop" ]; };
     monitorScreen = lib.mkOption { type = lib.types.int; };
     gpuSensors = lib.mkOption { type = lib.types.listOf lib.types.str; };
+    gpuSensorLabels = lib.mkOption { type = lib.types.attrsOf lib.types.str; default = {}; };
     mangohudFontSize = lib.mkOption { type = lib.types.int; };
     fpsLimit = lib.mkOption { type = lib.types.str; };
     mutable = lib.mkOption { type = lib.types.listOf lib.types.attrs; default = []; };

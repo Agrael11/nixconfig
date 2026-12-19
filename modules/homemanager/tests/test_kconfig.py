@@ -28,7 +28,7 @@ for host,data in manifest.items():
  assert 'TurnOffDisplayWhenIdle=false' in power
  lock=(root/'kscreenlockerrc').read_text()
  assert 'Autolock=false' in lock
- assert ('LockOnResume=true' if host=='Laptop' else 'LockOnResume=false') in lock
+ assert ('LockOnResume=true' if host in ('Laptop', 'Laptop2') else 'LockOnResume=false') in lock
  shortcuts=(root/'kglobalshortcutsrc').read_text()
  assert 'Window Maximize=Meta+Up' in shortcuts and 'Tachi Snap Right=Meta+Right' in shortcuts
  assert 'CurrentMonitorScreenShot=Print' in shortcuts

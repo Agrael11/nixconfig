@@ -18,7 +18,7 @@ import signal
 parser = argparse.ArgumentParser()
 parser.add_argument('manifest', type=pathlib.Path)
 parser.add_argument('scripts', type=pathlib.Path)
-parser.add_argument('--host', choices=['Desktop', 'Laptop'], default='Desktop')
+parser.add_argument('--host', choices=['Desktop', 'Laptop', 'Laptop2'], default='Desktop')
 args = parser.parse_args()
 source = pathlib.Path(__file__).resolve().parents[1] / 'tachi'
 outputs = 2 if args.host == 'Desktop' else 1
