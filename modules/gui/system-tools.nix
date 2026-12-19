@@ -1,6 +1,7 @@
 { pkgs, ... }: {
   environment.systemPackages = with pkgs; [
     gnome-disk-utility
+    krusader
     mission-center
     gparted
   ];
