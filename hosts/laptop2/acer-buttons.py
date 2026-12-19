@@ -28,13 +28,21 @@ def mode():
     raise ConnectionError("acpid disconnected")
 
 
-def nitrosense(command):
+def nitrosense():
+    from evdev import UInput, ecodes
+
+
     devices = Path("/sys/bus/hid/devices").glob("0018:1025:174B.*/hidraw/hidraw*")
     device, = devices
-    with (Path("/dev") / device.name).open("rb", buffering=0) as hid:
+    with (
+        (Path("/dev") / device.name).open("rb", buffering=0) as hid,
+        UInput({ecodes.EV_KEY: [ecodes.KEY_NUMLOCK]}, name="Acer Nitro Num Lock") as key,
+    ):
         while report := hid.read(256):
             if report == NITRO:
-                subprocess.run(["systemd-run", "--user", "--collect", "--", *command])
+                for value in (1, 0):
+                    key.write(ecodes.EV_KEY, ecodes.KEY_NUMLOCK, value)
+                    key.syn()
     raise ConnectionError("Acer control device disconnected")
 
 
@@ -42,4 +50,4 @@ if __name__ == "__main__":
     if sys.argv[1] == "mode":
         mode()
     else:
-        nitrosense(sys.argv[2:])
+        nitrosense()

@@ -1,15 +1,14 @@
 { pkgs, ... }:
 let
-  # Change this command to assign another application to the NitroSense key.
-  nitroCommand = [ "${pkgs.mission-center}/bin/missioncenter" ];
-  listener = button: args: {
+  numLockPython = pkgs.python3.withPackages (ps: [ ps.evdev ]);
+  listener = button: python: {
     description = "Acer ${button} button";
     wantedBy = [ "graphical-session.target" ];
     partOf = [ "graphical-session.target" ];
     unitConfig.ConditionUser = "tachi";
-    path = [ pkgs.power-profiles-daemon pkgs.libnotify pkgs.systemd ];
+    path = [ pkgs.power-profiles-daemon pkgs.libnotify ];
     serviceConfig = {
-      ExecStart = "${pkgs.python3}/bin/python3 ${./acer-buttons.py} ${button} ${pkgs.lib.escapeShellArgs args}";
+      ExecStart = "${python}/bin/python3 ${./acer-buttons.py} ${button}";
       Restart = "on-failure";
       RestartSec = 5;
     };
@@ -23,7 +22,7 @@ in {
   '';
 
   systemd.user.services = {
-    acer-mode = listener "mode" [];
-    acer-nitrosense = listener "nitrosense" nitroCommand;
+    acer-mode = listener "mode" pkgs.python3;
+    acer-nitrosense = listener "nitrosense" numLockPython;
   };
 }
