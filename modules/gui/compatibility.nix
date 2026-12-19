@@ -1,7 +1,7 @@
 { pkgs, ... }: {
   environment.systemPackages = with pkgs; [
     kdePackages.qtwebengine
-    wine
+    wineWow64Packages.stable
     winetricks
     xwayland
     appimage-run
