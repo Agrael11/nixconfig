@@ -3,6 +3,10 @@
 	inputs = {
 		nixpkgs.url = "github:nixos/nixpkgs/nixos-26.05";
 		nixpkgs-unstable.url = "github:nixos/nixpkgs/nixos-unstable";
+		winapps = {
+			url = "github:winapps-org/winapps";
+			inputs.nixpkgs.follows = "nixpkgs-unstable";
+		};
 		nix-flatpak.url = "github:gmodena/nix-flatpak";
     home-manager = {
       url = "github:nix-community/home-manager/release-26.05";
@@ -33,7 +37,7 @@
 		};
 	};
 	
-	outputs = inputs@{ self, nixpkgs, nixpkgs-unstable, nix-flatpak, sc0710, grub2-themes, jetbrains-plugins, vscode-extensions, home-manager, plasma-manager, advanced-weather }: {
+	outputs = inputs@{ self, nixpkgs, nixpkgs-unstable, nix-flatpak, sc0710, grub2-themes, jetbrains-plugins, vscode-extensions, home-manager, plasma-manager, advanced-weather, ... }: {
 		nixosConfigurations = {
 			Desktop = nixpkgs.lib.nixosSystem {
 				system = "x86_64-linux";
