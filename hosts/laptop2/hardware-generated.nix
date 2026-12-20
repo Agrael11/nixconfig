@@ -18,6 +18,11 @@
       fsType = "ext4";
     };
 
+  fileSystems."/media/data_disk" =
+    { device = "/dev/disk/by-uuid/2a8e4c5d-2c64-497c-aaf6-44caa87908fc";
+      fsType = "ext4";
+    };
+
   fileSystems."/boot" =
     { device = "/dev/disk/by-uuid/559C-F691";
       fsType = "vfat";
