@@ -14,7 +14,7 @@
   };
 
   environment.sessionVariables = {
-    PATH = [ "~/.local/bin/" ];
+    PATH = [ "$HOME/.local/bin" ];
     XDG_CONFIG_HOME = "$HOME/.config";
   };
 }
