@@ -71,7 +71,6 @@
 			Laptop2 = nixpkgs.lib.nixosSystem {
 				system = "x86_64-linux";
         		specialArgs = { 
-					extraExport = "VK_ICD_FILENAMES=/run/opengl-driver/share/vulkan/icd.d/nvidia_icd.json";
 					hres = "1920"; 
 					vres = "1080"; 
 					pkgs-unstable = import nixpkgs-unstable {
