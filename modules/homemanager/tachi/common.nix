@@ -19,5 +19,6 @@
     enable = true;
     overrideConfig = false;
     immutableByDefault = false;
+    input.keyboard.numlockOnStartup = "on";
   };
 }
