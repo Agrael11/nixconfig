@@ -66,6 +66,7 @@ in {
       Timer = {
         OnStartupSec = "30s";
         OnUnitActiveSec = "10s";
+        AccuracySec = "1s";
         Unit = "windows-vm-idle.service";
       };
       Install.WantedBy = [ "timers.target" ];

@@ -19,7 +19,9 @@ and the regular Moonlight client remains available for other hosts.
   stream; the VM stays on as long as a client is holding the shared lifetime
   lock. A detached Store game is not itself a tracked stream process.
 - A VM automatically started by the manager receives a graceful shutdown
-  request after 60 seconds with no clients (plus the 10-second timer interval).
+  request after 60 seconds from the first idle check. The timer checks every
+  10 seconds with a one-second accuracy window, so the shutdown request may
+  arrive slightly later than one minute after closing the last client.
   It prefers the QEMU guest agent and falls back to ACPI if the agent request
   fails and the VM is still running. Install the QEMU Guest Agent from the
   virtio-win ISO and add a UNIX socket channel named `org.qemu.guest_agent.0`
