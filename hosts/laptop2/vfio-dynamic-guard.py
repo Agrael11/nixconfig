@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Read-only preflight for Laptop2's libvirt-managed RTX 5060 PCI assignment."""
+"""Guard and user-authorized application handoff for Laptop2 RTX passthrough."""
 
 import html
+import json
 import os
 from pathlib import Path
 import re
 import stat
+import time
 import subprocess
 import sys
 import syslog
@@ -174,33 +176,249 @@ def hook(args, xml):
                            + describe(blockers))
 
 
-def preflight(vm, dialog):
+# Only known, restartable desktop groups. Never signal arbitrary PIDs, KWin,
+# system services, other users or a terminal containing unrelated processes.
+APPS = {
+    "steam": ("steam",),
+    "discord": ("discord",),
+    "brave": ("brave-browser", "brave"),
+    "lutris": ("net.lutris.lutris", "lutris"),
+    "curseforge": ("curseforge",),
+}
+SYSTEM_APPS = {
+    "plasma": "plasma-plasmashell.service",
+    "stats": "plasma-ksystemstats.service",
+}
+SYSTEM_BIN = Path("/run/current-system/sw/bin")
+STATS_DROPIN = "95-windows-vm-gpu.conf"
+AMD_ENV = {
+    "__NV_PRIME_RENDER_OFFLOAD": None,
+    "__NV_PRIME_RENDER_OFFLOAD_PROVIDER": None,
+    "__VK_LAYER_NV_optimus": None,
+    "VK_DRIVER_FILES": None,
+    "VK_ICD_FILENAMES": None,
+    "__GLX_VENDOR_LIBRARY_NAME": "mesa",
+    "__EGL_VENDOR_LIBRARY_FILENAMES": (
+        "/run/opengl-driver/share/glvnd/egl_vendor.d/50_mesa.json:"
+        "/run/opengl-driver-32/share/glvnd/egl_vendor.d/50_mesa.json"),
+    "VK_LOADER_DRIVERS_DISABLE": "*nvidia*",
+}
+
+
+def app_group(unit):
+    unit = unit.replace(r"\x2d", "-").lower()
+    for group, names in APPS.items():
+        for name in names:
+            if re.fullmatch(r"app-" + re.escape(name) +
+                            r"(?:@[^/]+|-[-a-z0-9]+)?\.(?:service|scope)", unit):
+                return group
+    return next((key for key, name in SYSTEM_APPS.items() if unit == name), None)
+
+
+def systemctl(*args, check=True):
+    return subprocess.run([str(SYSTEM_BIN / "systemctl"), "--user", *args],
+                          check=check, text=True, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, timeout=45)
+
+
+def active_units():
+    output = systemctl("list-units", "--type=service", "--type=scope",
+                       "--state=running", "--plain", "--no-legend", "--no-pager").stdout
+    return {line.split()[0] for line in output.splitlines() if line.split()}
+
+
+def pid_units(pid, proc=Path("/proc")):
+    path = proc / str(pid)
+    try:
+        if path.stat().st_uid != os.getuid():
+            return set()
+        return {part for line in (path / "cgroup").read_text().splitlines()
+                for part in line.split("/") if part.endswith((".service", ".scope"))}
+    except (OSError, UnicodeError):
+        return set()
+
+
+def close_plan(blockers):
+    active = active_units()
+    own = pid_units(os.getpid())
+    groups = {}
+    unknown = []
+    for pid, name, nodes in blockers:
+        matches = {app_group(unit) for unit in pid_units(pid) & active} - {None}
+        if len(matches) != 1:
+            unknown.append(name)
+            continue
+        group = matches.pop()
+        units = sorted(unit for unit in active if app_group(unit) == group)
+        if own.intersection(units) or (group in APPS and not (SYSTEM_BIN / group).exists()):
+            unknown.append(name)
+            continue
+        groups[group] = units
+    return groups, unknown
+
+
+def queue_load(path):
+    try:
+        return json.loads(path.read_text())
+    except FileNotFoundError:
+        return {}
+
+
+def queue_save(path, queue):
+    if queue:
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(queue))
+        tmp.replace(path)
+    else:
+        path.unlink(missing_ok=True)
+
+
+def stats_dropin():
+    return (Path(os.environ["XDG_RUNTIME_DIR"]) / "systemd/user" /
+            (SYSTEM_APPS["stats"] + ".d") / STATS_DROPIN)
+
+
+def close_groups(groups, path, smi_stub):
+    queue = queue_load(path)
+    for group, units in groups.items():
+        if group in queue:
+            # Do not repeatedly restart a service that failed to release its
+            # handles; leave the blocker visible for manual intervention.
+            continue
+        if group == "stats" and stats_dropin().exists():
+            raise RuntimeError("Unexpected existing NVIDIA monitoring override; inspect " + str(stats_dropin()))
+        queue[group] = {"units": units}
+        queue_save(path, queue)  # Write recovery information BEFORE changing anything.
+        if group == "stats":
+            dropin = stats_dropin()
+            dropin.parent.mkdir(parents=True, exist_ok=True)
+            dropin.write_text('[Service]\nEnvironment="PATH=' + smi_stub +
+                              ':/run/current-system/sw/bin"\n')
+            systemctl("daemon-reload")
+            systemctl("restart", SYSTEM_APPS[group])
+        elif group == "plasma":
+            # The dynamic profile already pins this service to Mesa.
+            systemctl("restart", SYSTEM_APPS[group])
+        else:
+            systemctl("stop", *units)
+
+
+def set_manager_env(values):
+    unset = [key for key, value in values.items() if value is None]
+    set_values = [f"{key}={value}" for key, value in values.items() if value is not None]
+    if unset:
+        systemctl("unset-environment", *unset)
+    if set_values:
+        systemctl("set-environment", *set_values)
+
+
+def prefer_amd(path):
+    # Newly launched KDE applications should also use AMD while the VM runs.
+    # This only changes the user manager; existing processes keep their env.
+    queue = queue_load(path)
+    if "_environment" not in queue:
+        previous = dict(line.split("=", 1) for line in
+                        systemctl("show-environment").stdout.splitlines() if "=" in line)
+        queue["_environment"] = {key: previous.get(key) for key in AMD_ENV}
+        queue_save(path, queue)
+    set_manager_env(AMD_ENV)
+
+
+def restore(path):
+    queue = queue_load(path)
+    if not queue:
+        return 0
+    if (driver(GPU), driver(AUDIO)) != ("nvidia", "snd_hda_intel"):
+        print("RTX drivers have not returned yet; will retry application restoration.", file=sys.stderr)
+        return 1
+    if "_environment" in queue:
+        # Restore the original app defaults before starting any applications.
+        set_manager_env(queue["_environment"])
+        del queue["_environment"]
+        queue_save(path, queue)
+    for group, entry in list(queue.items()):
+        try:
+            if group == "stats":
+                stats_dropin().unlink(missing_ok=True)
+                systemctl("daemon-reload")
+                systemctl("restart", SYSTEM_APPS[group])
+            elif group == "plasma":
+                # Plasma was restarted on AMD and stays there by design.
+                systemctl("start", SYSTEM_APPS[group])
+            elif group in APPS:
+                if not any(app_group(unit) == group for unit in active_units()):
+                    # Stable original autostart units retain the user's settings.
+                    stable = [u for u in entry["units"] if u.endswith("@autostart.service")
+                              and app_group(u) == group]
+                    if stable:
+                        systemctl("start", *stable)
+                    else:
+                        # Transient scopes cannot be restarted. Launch a new
+                        # independent user service, not a child of the idle timer.
+                        subprocess.run([str(SYSTEM_BIN / "systemd-run"), "--user", "--collect",
+                                        "--unit=app-" + group + "-vmrestore-" + str(time.monotonic_ns()),
+                                        "--property=Type=exec", "--property=ExitType=cgroup",
+                                        str(SYSTEM_BIN / group)], check=True, timeout=45)
+            else:
+                raise RuntimeError("Unknown application in GPU recovery queue: " + group)
+        except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
+            print(f"Could not restore {group}: {exc}", file=sys.stderr)
+            continue
+        del queue[group]
+        queue_save(path, queue)
+    return int(bool(queue))
+
+
+def preflight(vm, dialog, queue_path=None, smi_stub=""):
     if vm != VM:
         return 0
+    path = Path(queue_path) if queue_path else None
     while True:
         validate_hardware()
         blockers = holders(device_nodes())
         if not blockers:
+            if path:
+                prefer_amd(path)
             return 0
-        message = "Close these applications before transferring the RTX 5060 to Windows:\n" + describe(blockers)
+        message = "These applications are blocking RTX 5060 passthrough:\n" + describe(blockers)
         if not (os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY")):
             print(message, file=sys.stderr)
             return 1
-        # No SIGTERM/SIGKILL: let the user save and close applications normally.
-        # Escape process-controlled text before placing it in KDialog rich text.
-        result = subprocess.run([dialog, "--title", "NVIDIA GPU is in use",
-                                 "--warningcontinuecancel",
-                                 "<qt>" + html.escape(message).replace("\n", "<br/>") + "</qt>",
-                                 "--continue-label", "Retry", "--cancel-label", "Cancel"],
-                                check=False)
-        if result.returncode:
-            return 1
+        groups, unknown = close_plan(blockers) if path else ({}, [])
+        if path:
+            groups = {key: units for key, units in groups.items() if key not in queue_load(path)}
+        command = [dialog, "--title", "NVIDIA GPU is in use"]
+        if groups:
+            message += ("\n\nForce quit and restore after end: " + ", ".join(sorted(groups)) +
+                        ". Unsaved data and running games can be lost. Apps, not their previous state, "
+                        "will be reopened. Plasma panel may briefly restart.")
+            if unknown:
+                message += "\nClose manually: " + ", ".join(sorted(set(unknown)))
+            command += ["--warningyesnocancel",
+                        "<qt>" + html.escape(message).replace("\n", "<br/>") + "</qt>",
+                        "--yes-label", "Force quit and restore after end",
+                        "--no-label", "Retry", "--cancel-label", "Cancel"]
+            result = subprocess.run(command, check=False)
+            if result.returncode == 0:
+                prefer_amd(path)
+                close_groups(groups, path, smi_stub)
+                time.sleep(2)
+            elif result.returncode != 1:
+                return 1
+        else:
+            command += ["--warningcontinuecancel",
+                        "<qt>" + html.escape(message).replace("\n", "<br/>") + "</qt>",
+                        "--continue-label", "Retry", "--cancel-label", "Cancel"]
+            if subprocess.run(command, check=False).returncode:
+                return 1
 
 
 def main(args):
     mode, *rest = args
     if mode == "preflight":
         return preflight(*rest)
+    if mode == "restore":
+        return restore(Path(rest[0]))
     if mode == "hook":
         # Other hook events, including reconnect, must never veto a running VM.
         if len(rest) >= 3 and rest[1:3] in [["prepare", "begin"], ["release", "end"]]:
@@ -222,6 +440,6 @@ def main(args):
 if __name__ == "__main__":
     try:
         sys.exit(main(sys.argv[1:]))
-    except (OSError, RuntimeError, ValueError, ET.ParseError) as exc:
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError, ET.ParseError) as exc:
         print(f"Laptop2 VFIO: {exc}", file=sys.stderr)
         sys.exit(1)

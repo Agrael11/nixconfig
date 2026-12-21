@@ -3,8 +3,26 @@
 let
   guard = ./vfio-dynamic-guard.py;
   python = "${pkgs.python3}/bin/python3";
+  # The stats service normally probes NVML through nvidia-smi dmon.
+  # During passthrough, skip only that probe while retaining CPU/AMD sensors.
+  smiStub = pkgs.writeShellScriptBin "nvidia-smi" "exit 1";
+  mesaEgl = "/run/opengl-driver/share/glvnd/egl_vendor.d/50_mesa.json:/run/opengl-driver-32/share/glvnd/egl_vendor.d/50_mesa.json";
+  mesaDropin = ''
+    [Service]
+    UnsetEnvironment=__NV_PRIME_RENDER_OFFLOAD __NV_PRIME_RENDER_OFFLOAD_PROVIDER __VK_LAYER_NV_optimus VK_DRIVER_FILES VK_ICD_FILENAMES
+    Environment=__GLX_VENDOR_LIBRARY_NAME=mesa
+    Environment=__EGL_VENDOR_LIBRARY_FILENAMES=${mesaEgl}
+    Environment=VK_LOADER_DRIVERS_DISABLE=*nvidia*
+  '';
   gpuPreflight = pkgs.writeShellScriptBin "windows-vm-gpu-preflight" ''
-    exec ${python} ${guard} preflight "$1" ${pkgs.kdePackages.kdialog}/bin/kdialog
+    unset __NV_PRIME_RENDER_OFFLOAD __NV_PRIME_RENDER_OFFLOAD_PROVIDER __VK_LAYER_NV_optimus VK_DRIVER_FILES VK_ICD_FILENAMES
+    export __GLX_VENDOR_LIBRARY_NAME=mesa
+    export __EGL_VENDOR_LIBRARY_FILENAMES=${mesaEgl}
+    export VK_LOADER_DRIVERS_DISABLE='*nvidia*'
+    exec ${python} ${guard} preflight "$1" ${pkgs.kdePackages.kdialog}/bin/kdialog "$2" ${smiStub}/bin
+  '';
+  gpuRestore = pkgs.writeShellScriptBin "windows-vm-gpu-restore" ''
+    exec ${python} ${guard} restore "$1"
   '';
   gpuStatus = pkgs.writeShellScriptBin "windows-vm-gpu-status" ''
     exec ${python} ${guard} status
@@ -43,8 +61,11 @@ in {
     };
 
     environment.sessionVariables = {
-      __NV_PRIME_RENDER_OFFLOAD = lib.mkForce null;
-      __GLX_VENDOR_LIBRARY_NAME = lib.mkForce null;
+      # Native games prefer the RTX without per-game launch arguments.
+      __NV_PRIME_RENDER_OFFLOAD = lib.mkForce "1";
+      __GLX_VENDOR_LIBRARY_NAME = lib.mkForce "nvidia";
+      # The default NVIDIA Optimus layer sorts NVIDIA first, but still exposes
+      # the AMD device when the RTX is not available.
       __VK_LAYER_NV_optimus = lib.mkForce null;
       VK_ICD_FILENAMES = lib.mkForce null;
     };
@@ -53,17 +74,26 @@ in {
     # Prefer the iGPU for the lifetime of the Plasma session. Resolve the
     # stable by-path link to cardN: KWin's device list uses colon separators
     # and some versions have problems re-adding a GPU via a symlink.
-    home-manager.users.tachi.home.file.".config/plasma-workspace/env/10-laptop2-igpu.sh".text = ''
+    home-manager.users.tachi.home.file = (lib.genAttrs
+      (map (unit: ".config/systemd/user/${unit}.d/90-laptop2-igpu.conf") [
+        "plasma-kwin_wayland.service"
+        "plasma-plasmashell.service"
+        "plasma-kded6.service"
+        "plasma-ksmserver.service"
+      ])
+      (_: { text = mesaDropin; })) // {
+      ".config/plasma-workspace/env/10-laptop2-igpu.sh".text = ''
       if [ -e /dev/dri/by-path/pci-0000:65:00.0-card ]; then
         export KWIN_DRM_DEVICES="$(${pkgs.coreutils}/bin/readlink -f /dev/dri/by-path/pci-0000:65:00.0-card)"
       fi
-    '';
+      '';
+    };
 
     # Don't hold an NVENC context merely because Linux has logged in.
     # Host Sunshine can still be started manually when the RTX is available.
     services.sunshine.autoStart = lib.mkForce false;
 
-    environment.systemPackages = [ gpuPreflight gpuStatus ];
+    environment.systemPackages = [ gpuPreflight gpuRestore gpuStatus ];
     # prepare/begin runs before libvirt detaches host devices. Never call
     # virsh from the hook: libvirt itself is waiting for its completion.
     virtualisation.libvirtd.hooks.qemu."10-laptop2-vfio-guard" = lib.mkForce gpuHook;

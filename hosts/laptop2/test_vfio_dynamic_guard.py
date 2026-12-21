@@ -104,6 +104,89 @@ class DynamicGuardTests(unittest.TestCase):
              patch.object(guard.subprocess, "run", return_value=subprocess.CompletedProcess([], 1)):
             self.assertEqual(guard.preflight(guard.VM, "kdialog"), 1)
 
+    def test_group_lookup_and_unknown_or_own_units(self):
+        units = {"app-discord-3256.scope", "app-discord@autostart.service",
+                 r"app-brave\x2dbrowser@abc.service", "app-steam@autostart.service",
+                 "plasma-ksystemstats.service", "plasma-kwin_wayland.service"}
+        processes = {
+            1: {"app-discord-3256.scope"},
+            2: {r"app-brave\x2dbrowser@abc.service"},
+            3: {"app-steam@autostart.service"},
+            4: {"plasma-kwin_wayland.service"},
+            5: {"plasma-ksystemstats.service"},
+            os.getpid(): {"app-steam@autostart.service"},
+        }
+        with patch.object(guard, "active_units", return_value=units), \
+             patch.object(guard, "pid_units", side_effect=lambda pid: processes.get(pid, set())), \
+             patch.object(Path, "exists", return_value=True):
+            groups, unknown = guard.close_plan([(i, f"process{i}", []) for i in range(1, 6)])
+        self.assertEqual(groups, {
+            "discord": ["app-discord-3256.scope", "app-discord@autostart.service"],
+            "brave": [r"app-brave\x2dbrowser@abc.service"], "stats": ["plasma-ksystemstats.service"],
+        })
+        self.assertEqual(unknown, ["process3", "process4"])
+
+    def test_force_choice_journals_and_closes_only_approved_groups(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.dict(os.environ, {"WAYLAND_DISPLAY": "wayland-0"}), \
+             patch.object(guard, "validate_hardware"), \
+             patch.object(guard, "device_nodes", return_value={}), \
+             patch.object(guard, "holders", side_effect=[[(123, "steam", [])], []]), \
+             patch.object(guard, "close_plan", return_value=({"steam": ["app-steam@autostart.service"]}, [])), \
+             patch.object(guard, "prefer_amd"), \
+             patch.object(guard, "systemctl") as ctl, \
+             patch.object(guard.time, "sleep"), \
+             patch.object(guard.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run:
+            path = Path(tmp) / "restore.json"
+            self.assertEqual(guard.preflight(guard.VM, "kdialog", str(path)), 0)
+            self.assertIn("Force quit and restore after end", run.call_args.args[0])
+            self.assertEqual(guard.queue_load(path), {"steam": {"units": ["app-steam@autostart.service"]}})
+            ctl.assert_called_once_with("stop", "app-steam@autostart.service")
+
+    def test_restore_waits_for_both_native_drivers(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(guard, "driver", return_value="vfio-pci"), \
+             patch.object(guard, "systemctl") as ctl:
+            path = Path(tmp) / "restore.json"
+            guard.queue_save(path, {"steam": {"units": ["app-steam@autostart.service"]}})
+            self.assertEqual(guard.restore(path), 1)
+            self.assertTrue(path.exists())
+            ctl.assert_not_called()
+
+    def test_restore_original_environment_before_apps(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(guard, "driver", side_effect=["nvidia", "snd_hda_intel"]), \
+             patch.object(guard, "active_units", return_value=set()), \
+             patch.object(guard, "systemctl") as ctl:
+            path = Path(tmp) / "restore.json"
+            guard.queue_save(path, {
+                "_environment": {"__GLX_VENDOR_LIBRARY_NAME": "nvidia", "VK_LOADER_DRIVERS_DISABLE": None},
+                "steam": {"units": ["app-steam@autostart.service"]},
+            })
+            self.assertEqual(guard.restore(path), 0)
+            self.assertFalse(path.exists())
+            self.assertEqual([x.args for x in ctl.call_args_list], [
+                ("unset-environment", "VK_LOADER_DRIVERS_DISABLE"),
+                ("set-environment", "__GLX_VENDOR_LIBRARY_NAME=nvidia"),
+                ("start", "app-steam@autostart.service"),
+            ])
+
+    def test_monitor_only_override_is_removed_after_restore(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.dict(os.environ, {"XDG_RUNTIME_DIR": tmp}), \
+             patch.object(guard, "driver", side_effect=["nvidia", "snd_hda_intel"]), \
+             patch.object(guard, "systemctl") as ctl:
+            path = Path(tmp) / "restore.json"
+            guard.close_groups({"stats": ["plasma-ksystemstats.service"]}, path, "/stub/bin")
+            self.assertIn("/stub/bin", guard.stats_dropin().read_text())
+            self.assertEqual(guard.restore(path), 0)
+            self.assertFalse(guard.stats_dropin().exists())
+            self.assertFalse(path.exists())
+            self.assertEqual([x.args for x in ctl.call_args_list], [
+                ("daemon-reload",), ("restart", "plasma-ksystemstats.service"),
+                ("daemon-reload",), ("restart", "plasma-ksystemstats.service"),
+            ])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -94,7 +94,7 @@ class LifecycleTests(unittest.TestCase):
              patch.object(vm.subprocess, "run", return_value=subprocess.CompletedProcess([], 1)) as run:
             with self.assertRaisesRegex(RuntimeError, "GPU transfer cancelled"):
                 self.manager.start()
-            run.assert_called_once_with([str(guard), "test-vm"], check=False)
+            run.assert_called_once_with([str(guard), "test-vm", str(self.manager.restore_path)], check=False)
         self.assertEqual(self.actions, [])
         self.assertIsNone(self.manager.state())
 
@@ -105,8 +105,50 @@ class LifecycleTests(unittest.TestCase):
              patch.object(vm.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run:
             self.manager.start()
             self.manager.start()  # A second managed app must not try to detach the GPU.
-            run.assert_called_once_with([str(guard), "test-vm"], check=False)
+            run.assert_called_once_with([str(guard), "test-vm", str(self.manager.restore_path)], check=False)
         self.assertEqual(self.actions, [('start',)])
+
+    def test_recover_after_cancel_even_without_vm_ownership(self):
+        guard = Path(self.tmp.name) / "preflight"
+        guard.touch()
+        restore = Path(self.tmp.name) / "restore"
+        restore.touch()
+        def run(argv, **kwargs):
+            if argv[0] == str(guard):
+                self.manager.restore_path.write_text("{}")
+                return subprocess.CompletedProcess(argv, 1)
+            self.assertEqual(argv, [str(restore), str(self.manager.restore_path)])
+            self.manager.restore_path.unlink()
+            return subprocess.CompletedProcess(argv, 0)
+        with patch.object(vm, "GPU_PREFLIGHT", guard), \
+             patch.object(vm, "GPU_RESTORE", restore), \
+             patch.object(vm.subprocess, "run", side_effect=run) as call:
+            with self.assertRaisesRegex(RuntimeError, "GPU transfer cancelled"):
+                self.manager.start()
+            self.assertEqual(call.call_count, 2)
+        self.assertFalse(self.manager.restore_path.exists())
+        self.assertEqual(self.actions, [])
+
+    def test_restore_only_after_actual_poweroff_even_if_unowned(self):
+        self.manager.restore_path.write_text("{}")
+        self.current_state = "running"
+        with patch.object(self.manager, "restore_apps") as restore:
+            self.manager.idle()
+            restore.assert_not_called()
+            self.current_state = "shut off"
+            self.manager.idle()
+            restore.assert_called_once_with()
+
+    def test_dynamic_client_does_not_inherit_the_nvidia_defaults(self):
+        with patch.dict(os.environ, {"__NV_PRIME_RENDER_OFFLOAD": "1",
+                                     "__GLX_VENDOR_LIBRARY_NAME": "nvidia",
+                                     "VK_ICD_FILENAMES": "nvidia_icd.json"}):
+            env = vm.client_environment(True)
+            self.assertEqual(env["__GLX_VENDOR_LIBRARY_NAME"], "mesa")
+            self.assertEqual(env["VK_LOADER_DRIVERS_DISABLE"], "*nvidia*")
+            self.assertNotIn("__NV_PRIME_RENDER_OFFLOAD", env)
+            self.assertNotIn("VK_ICD_FILENAMES", env)
+            self.assertEqual(vm.client_environment(False)["__GLX_VENDOR_LIBRARY_NAME"], "nvidia")
 
     def test_manual_boot_not_adopted(self):
         self.current_state = 'running'

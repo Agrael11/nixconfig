@@ -21,6 +21,21 @@ VIRSH = os.environ.get("WINVM_VIRSH", "/run/current-system/sw/bin/virsh")
 IDLE_SECONDS = 60
 BOOT_SECONDS = 180
 GPU_PREFLIGHT = Path("/run/current-system/sw/bin/windows-vm-gpu-preflight")
+GPU_RESTORE = Path("/run/current-system/sw/bin/windows-vm-gpu-restore")
+
+
+def client_environment(dynamic):
+    env = {**os.environ, "WINAPPS_VM_MANAGED": "1"}
+    if dynamic:
+        for name in ("__NV_PRIME_RENDER_OFFLOAD", "__NV_PRIME_RENDER_OFFLOAD_PROVIDER",
+                     "__VK_LAYER_NV_optimus", "VK_DRIVER_FILES", "VK_ICD_FILENAMES"):
+            env.pop(name, None)
+        env.update(__GLX_VENDOR_LIBRARY_NAME="mesa",
+                   __EGL_VENDOR_LIBRARY_FILENAMES=(
+                       "/run/opengl-driver/share/glvnd/egl_vendor.d/50_mesa.json:"
+                       "/run/opengl-driver-32/share/glvnd/egl_vendor.d/50_mesa.json"),
+                   VK_LOADER_DRIVERS_DISABLE="*nvidia*")
+    return env
 
 
 def config():
@@ -69,6 +84,7 @@ class Lifecycle:
         self.directory = runtime / "windows-vm-lifecycle" / key
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.state_path = self.directory / "state.json"
+        self.restore_path = self.directory / "gpu-restore.json"
         self.mutex = self.directory / "state.lock"
         self.activity = self.directory / "activity.lock"
 
@@ -85,6 +101,14 @@ class Lifecycle:
         tmp = self.state_path.with_suffix(".tmp")
         tmp.write_text(json.dumps(data))
         tmp.replace(self.state_path)
+
+    def restore_apps(self):
+        if not self.restore_path.exists():
+            return
+        if not GPU_RESTORE.is_file():
+            raise RuntimeError("GPU application recovery pending; restore helper missing")
+        if subprocess.run([str(GPU_RESTORE), str(self.restore_path)], check=False).returncode:
+            raise RuntimeError("GPU application recovery pending; will retry after shutdown")
 
     def domain_state(self):
         return virsh("domstate", self.vm)
@@ -108,16 +132,25 @@ class Lifecycle:
                     state = self.domain_state()
             if state == "shut off":
                 self.save(None)
-                # Only the optional dynamic GPU profile installs this guard.
-                # It may wait for the user to close GPU clients; never kill them.
-                if GPU_PREFLIGHT.is_file():
-                    result = subprocess.run([str(GPU_PREFLIGHT), self.vm], check=False)
-                    if result.returncode:
-                        raise RuntimeError("GPU transfer cancelled or unavailable; run windows-vm-gpu-status")
+                self.restore_apps()
                 try:
+                    # Shared WinApps/Moonlight preflight; recovery is journaled
+                    # independently of the VM's auto-shutdown ownership.
+                    if GPU_PREFLIGHT.is_file():
+                        result = subprocess.run([str(GPU_PREFLIGHT), self.vm,
+                                                 str(self.restore_path)], check=False)
+                        if result.returncode:
+                            raise RuntimeError("GPU transfer cancelled or unavailable; run windows-vm-gpu-status")
                     virsh("start", self.vm, timeout=BOOT_SECONDS, capture_stderr=True)
-                except subprocess.CalledProcessError as exc:
-                    raise RuntimeError(f"Could not start {self.vm}: {exc.stderr or exc}") from exc
+                except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                    try:
+                        if self.domain_state() == "shut off":
+                            self.restore_apps()
+                    except (OSError, RuntimeError, subprocess.SubprocessError) as restore_error:
+                        print(f"{self.vm}: {restore_error}", file=sys.stderr)
+                    if isinstance(exc, subprocess.CalledProcessError):
+                        raise RuntimeError(f"Could not start {self.vm}: {exc.stderr or exc}") from exc
+                    raise
                 # Only a VM started by this manager is eligible for auto-shutdown.
                 self.save({"id": self.domain_id(), "idle_since": None})
             elif state == "paused":
@@ -131,9 +164,15 @@ class Lifecycle:
     def idle(self):
         with lock(self.mutex, fcntl.LOCK_EX):
             record = self.state()
+            if not record and not self.restore_path.exists():
+                return
+            if self.domain_state() == "shut off":
+                self.save(None)
+                self.restore_apps()
+                return
             if not record:
                 return
-            if self.domain_state() == "shut off" or self.domain_id() != record["id"]:
+            if self.domain_id() != record["id"]:
                 self.save(None)
                 return
             if record.get("shutdown_requested"):
@@ -249,7 +288,7 @@ def launch(mode, command, args):
             # With no app name, open the usual Moonlight library. An explicit
             # app uses Moonlight's stream CLI and exits when streaming ends.
             argv = [command, "stream", host, " ".join(args)] if args else [command]
-        return subprocess.call(argv, pass_fds=(fd,), env={**os.environ, "WINAPPS_VM_MANAGED": "1"})
+        return subprocess.call(argv, pass_fds=(fd,), env=client_environment(GPU_PREFLIGHT.is_file()))
 
 
 def migrate_shortcuts():
