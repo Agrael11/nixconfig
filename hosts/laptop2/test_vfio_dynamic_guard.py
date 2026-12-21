@@ -126,6 +126,13 @@ class DynamicGuardTests(unittest.TestCase):
         })
         self.assertEqual(unknown, ["process900003", "process900004"])
 
+    def test_creative_app_groups(self):
+        for unit in ("app-blender@abc.service", "app-org.blender.Blender-123.scope"):
+            self.assertEqual(guard.app_group(unit), "blender")
+        for unit in (r"app-davinci\x2dresolve@abc.service", "app-resolve-123.scope",
+                     "app-com.blackmagicdesign.resolve@abc.service"):
+            self.assertEqual(guard.app_group(unit), "davinci-resolve")
+
     def test_mission_center_group(self):
         for unit in ("app-io.missioncenter.MissionCenter@abc.service",
                      "app-missioncenter-123.scope",

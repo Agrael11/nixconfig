@@ -184,6 +184,8 @@ APPS = {
     "brave": ("brave-browser", "brave"),
     "lutris": ("net.lutris.lutris", "lutris"),
     "curseforge": ("curseforge",),
+    "blender": ("blender", "org.blender.blender"),
+    "davinci-resolve": ("davinci-resolve", "resolve", "com.blackmagicdesign.resolve"),
     # Mission Center reads NVML even when its UI renders on the AMD GPU.
     "missioncenter": ("io.missioncenter.missioncenter", "missioncenter", "mission-center"),
 }

@@ -10,13 +10,18 @@ Only the actual Laptop2 is configured. The AMD Radeon 780M (65:00.0, PCI
 audio (01:00.1, 10de:22eb) initially use their native Linux drivers, not
 boot-time VFIO. The stable AMD DRM device is resolved when Plasma starts.
 The NVIDIA framebuffer is disabled. Ordinary applications, including Qt/GTK
-desktop programs, use Mesa/AMD by default. Steam, Lutris and CurseForge
-automatically set NVIDIA PRIME variables for themselves and their games when
+desktop programs, use Mesa/AMD by default. Steam, Lutris, CurseForge,
+DaVinci Resolve and Blender automatically set NVIDIA PRIME variables for
+themselves and their child processes when
 the RTX is bound to the Linux driver. Their launcher wrappers remove the
 desktop's Mesa/Vulkan filters. When the RTX is not available, they use AMD
 instead. The KWin and Plasma service drop-ins and managed Moonlight/FreeRDP
 clients remain AMD-only. No individual Steam/Lutris/CurseForge game launch
-options are required. Standalone games can use the profile's dynamic
+options are required. The dynamic profile builds Blender with CUDA/OptiX
+support; select OptiX or CUDA in Blender's Cycles preferences and select GPU
+Compute for rendering. Resolve can use its CUDA GPU processing mode.
+This may require a larger Nix build; the other boot profiles and hosts
+keep the existing Blender package. Standalone games can use the profile's dynamic
 `nvidia-offload <command>` wrapper.
 Linux Sunshine does not autostart in this profile, but can be started
 manually. The existing profiles keep their GPU settings; a protective hook
@@ -43,7 +48,8 @@ VFIO-Test already owns both functions before allowing a passthrough VM start.
    WinApps shortcut. The expected behavior is a KDE dialog naming visible
    applications holding the RTX. Choose Cancel, save/close the apps and
    Retry, or **Force quit and restore after end** for known application groups.
-   Steam, Discord, Brave, Lutris, CurseForge and Mission Center are closed through their
+   Steam, Discord, Brave, Lutris, CurseForge, Mission Center, Blender and Resolve
+   are closed through their
    active user systemd units. The Plasma panel may briefly restart on AMD;
    the hardware statistics service temporarily skips its NVIDIA probe.
    Unknown apps, other users and the compositor are never force-closed.
