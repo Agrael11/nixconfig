@@ -1,0 +1,147 @@
+import fcntl
+import importlib.util
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+MODULE = Path(__file__).with_name('windows-vm-lifecycle.py')
+SPEC = importlib.util.spec_from_file_location('lifecycle', MODULE)
+vm = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(vm)
+
+
+class LifecycleTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.env = patch.dict(os.environ, {'XDG_RUNTIME_DIR': self.tmp.name})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        self.manager = vm.Lifecycle('test-vm')
+        self.current_state = 'shut off'
+        self.current_id = '-'
+        self.actions = []
+        self.clock = 100.0
+        self.fake = patch.object(vm, 'virsh', side_effect=self.virsh)
+        self.fake.start()
+        self.addCleanup(self.fake.stop)
+        self.client = patch.object(vm, 'unmanaged_clients_active', return_value=False)
+        self.clients = self.client.start()
+        self.addCleanup(self.client.stop)
+        self.time = patch.object(vm.time, 'monotonic', side_effect=lambda: self.clock)
+        self.time.start()
+        self.addCleanup(self.time.stop)
+
+    def virsh(self, action, name, *args, **kwargs):
+        self.assertEqual(name, 'test-vm')
+        if action == 'domstate':
+            return self.current_state
+        if action == 'domid':
+            return self.current_id
+        self.actions.append((action, *args))
+        if action == 'start':
+            self.current_state = 'running'
+            self.current_id = '5'
+        elif action == 'resume':
+            self.current_state = 'running'
+        return ''
+
+    def test_only_one_start_and_shutdown_after_last_lease(self):
+        with vm.lock(self.manager.activity, fcntl.LOCK_SH):
+            self.manager.start()
+            with vm.lock(self.manager.activity, fcntl.LOCK_SH):
+                self.manager.start()
+                self.manager.idle()
+                self.clock += 100
+                self.manager.idle()
+            self.manager.idle()
+        self.assertEqual(self.actions, [('start',)])
+        self.manager.idle()
+        self.clock += vm.IDLE_SECONDS - 1
+        self.manager.idle()
+        self.assertEqual(self.actions, [('start',)])
+        self.clock += 1
+        self.manager.idle()
+        self.manager.idle()
+        self.assertEqual(self.actions, [('start',), ('shutdown', '--mode', 'acpi')])
+
+    def test_manual_boot_not_adopted(self):
+        self.current_state = 'running'
+        self.current_id = '4'
+        self.manager.start()
+        self.manager.idle()
+        self.clock += 300
+        self.manager.idle()
+        self.assertEqual(self.actions, [])
+
+    def test_external_client_blocks_shutdown_and_restarts_idle_timer(self):
+        self.manager.start()
+        self.manager.idle()
+        self.clock += 100
+        self.clients.return_value = True
+        self.manager.idle()
+        self.clients.return_value = False
+        self.manager.idle()
+        self.assertEqual(self.actions, [('start',)])
+        self.clock += vm.IDLE_SECONDS
+        self.manager.idle()
+        self.assertEqual(self.actions[-1], ('shutdown', '--mode', 'acpi'))
+
+    def test_keep_and_manual_restart(self):
+        self.manager.start()
+        self.manager.keep()
+        self.manager.idle()
+        self.clock += 100
+        self.manager.idle()
+        self.assertEqual(self.actions, [('start',)])
+        self.current_state = 'shut off'
+        self.current_id = '-'
+        self.manager.start()
+        self.current_id = '7'
+        self.manager.idle()
+        self.assertIsNone(self.manager.state())
+
+    def test_config_ignores_credentials_and_nonlibvirt(self):
+        path = Path(self.tmp.name) / '.config/winapps/winapps.conf'
+        path.parent.mkdir(parents=True)
+        with patch.object(Path, 'home', return_value=Path(self.tmp.name)):
+            path.write_text('WAFLAVOR="libvirt"\nVM_NAME="some vm" # user\nRDP_IP=""\nRDP_PASS="unterminated\n')
+            self.assertEqual(vm.config(), ('some vm', '', 3389))
+            path.write_text('WAFLAVOR="manual"\nVM_NAME="some vm"\n')
+            self.assertIsNone(vm.config())
+
+    def test_moonlight_direct_and_winapps_share_vm(self):
+        with patch.object(vm, 'config', return_value=('test-vm', '', 3389)), \
+             patch.object(vm, 'wait_for_port', return_value='192.168.122.240') as wait, \
+             patch.object(vm.subprocess, 'call', return_value=0) as call:
+            self.assertEqual(vm.launch('moonlight', '/bin/moonlight', ['Forza Horizon 3']), 0)
+            self.assertEqual(call.call_args.args[0], ['/bin/moonlight', 'stream', '192.168.122.240', 'Forza Horizon 3'])
+            self.assertEqual(wait.call_args.args[-1], 47989)
+            self.assertTrue(call.call_args.kwargs['pass_fds'])
+            self.assertEqual(vm.launch('winapps', '/bin/winapps', ['windows']), 0)
+            self.assertEqual(call.call_args.args[0], ['/bin/winapps', 'windows'])
+            self.assertEqual(call.call_args.kwargs['env']['WINAPPS_VM_MANAGED'], '1')
+            self.assertEqual(wait.call_args.args[-1], 3389)
+        self.assertEqual(self.actions, [('start',)])
+
+    def test_nonlibvirt_winapps_passthrough(self):
+        with patch.object(vm, 'config', return_value=None), \
+             patch.object(vm.subprocess, 'call', return_value=0) as call:
+            self.assertEqual(vm.launch('winapps', '/bin/winapps', ['windows']), 0)
+            call.assert_called_once_with(['/bin/winapps', 'windows'])
+        self.assertEqual(self.actions, [])
+
+    def test_shortcut_migration(self):
+        path = Path(self.tmp.name) / '.local/share/applications/forza.desktop'
+        path.parent.mkdir(parents=True)
+        path.write_text('[Desktop Entry]\nExec=/nix/store/abc-winapps-0-unstable/bin/winapps windows %F\nIcon=unchanged\n')
+        with patch.object(Path, 'home', return_value=Path(self.tmp.name)):
+            vm.migrate_shortcuts()
+        self.assertIn('Exec=/run/current-system/sw/bin/winapps windows %F', path.read_text())
+        self.assertIn('Icon=unchanged', path.read_text())
+
+
+if __name__ == '__main__':
+    unittest.main()
