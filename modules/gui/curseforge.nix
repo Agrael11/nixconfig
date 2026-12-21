@@ -1,4 +1,4 @@
-{ pkgs, ... }:
+{ config, pkgs, ... }:
 
 let
   curseforge-src = pkgs.fetchurl {
@@ -13,6 +13,10 @@ let
     src = curseforge-src;
     # Odstránené nepotrebné knižnice, ak aplikácia beží, extraPkgs netreba
   };
+  prime = import ./prime-launcher.nix { inherit pkgs; };
+  curseforge = if config.nixconfig.gamingPrime.enable
+    then prime.wrap curseforge-bin "curseforge"
+    else curseforge-bin;
 in {
   programs.appimage = {
     enable = true;
@@ -20,7 +24,7 @@ in {
   };
 
   environment.systemPackages = [
-    curseforge-bin
+    curseforge
 
     (pkgs.makeDesktopItem {
       name = "curseforge";
@@ -29,7 +33,7 @@ in {
       comment = "Manage and install mods for Minecraft and World of Warcraft";
       
       # %u odovzdá kliknutú URL adresu (curseforge://) priamo do aplikácie
-      exec = "${curseforge-bin}/bin/curseforge %u";
+      exec = "${curseforge}/bin/curseforge %u";
       
       categories = [ "Game" ]; 
       icon = "joystick"; 

@@ -2,6 +2,7 @@
 { lib, pkgs, ... }:
 let
   guard = ./vfio-dynamic-guard.py;
+  prime = import ../../modules/gui/prime-launcher.nix { inherit pkgs; };
   python = "${pkgs.python3}/bin/python3";
   # The stats service normally probes NVML through nvidia-smi dmon.
   # During passthrough, skip only that probe while retaining CPU/AMD sensors.
@@ -50,7 +51,8 @@ in {
         sync.enable = lib.mkForce false;
         amdgpuBusId = lib.mkForce "PCI:101:0:0";
         offload.enable = true;
-        offload.enableOffloadCmd = true;
+        # Our dynamic offload command also clears the desktop's Mesa filters.
+        offload.enableOffloadCmd = lib.mkForce false;
       };
       modesetting.enable = lib.mkForce true;
       # Avoid keeping a host framebuffer or persistence context on the RTX.
@@ -61,15 +63,17 @@ in {
     };
 
     environment.sessionVariables = {
-      # Native games prefer the RTX without per-game launch arguments.
-      __NV_PRIME_RENDER_OFFLOAD = lib.mkForce "1";
-      __GLX_VENDOR_LIBRARY_NAME = lib.mkForce "nvidia";
-      # The default NVIDIA Optimus layer sorts NVIDIA first, but still exposes
-      # the AMD device when the RTX is not available.
+      # Do not let ordinary Qt, GTK, browsers or shells acquire RTX device
+      # handles. Game launchers override these defaults only in their children.
+      __NV_PRIME_RENDER_OFFLOAD = lib.mkForce null;
+      __GLX_VENDOR_LIBRARY_NAME = lib.mkForce "mesa";
+      __EGL_VENDOR_LIBRARY_FILENAMES = lib.mkForce mesaEgl;
+      VK_LOADER_DRIVERS_DISABLE = lib.mkForce "*nvidia*";
       __VK_LAYER_NV_optimus = lib.mkForce null;
       VK_ICD_FILENAMES = lib.mkForce null;
     };
     _module.args.extraExport = lib.mkForce "";
+    nixconfig.gamingPrime.enable = true;
 
     # Prefer the iGPU for the lifetime of the Plasma session. Resolve the
     # stable by-path link to cardN: KWin's device list uses colon separators
@@ -93,7 +97,7 @@ in {
     # Host Sunshine can still be started manually when the RTX is available.
     services.sunshine.autoStart = lib.mkForce false;
 
-    environment.systemPackages = [ gpuPreflight gpuRestore gpuStatus ];
+    environment.systemPackages = [ gpuPreflight gpuRestore gpuStatus prime.offload ];
     # prepare/begin runs before libvirt detaches host devices. Never call
     # virsh from the hook: libvirt itself is waiting for its completion.
     virtualisation.libvirtd.hooks.qemu."10-laptop2-vfio-guard" = lib.mkForce gpuHook;

@@ -184,6 +184,8 @@ APPS = {
     "brave": ("brave-browser", "brave"),
     "lutris": ("net.lutris.lutris", "lutris"),
     "curseforge": ("curseforge",),
+    # Mission Center reads NVML even when its UI renders on the AMD GPU.
+    "missioncenter": ("io.missioncenter.missioncenter", "missioncenter", "mission-center"),
 }
 SYSTEM_APPS = {
     "plasma": "plasma-plasmashell.service",

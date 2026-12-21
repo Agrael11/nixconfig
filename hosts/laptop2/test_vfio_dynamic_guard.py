@@ -109,22 +109,28 @@ class DynamicGuardTests(unittest.TestCase):
                  r"app-brave\x2dbrowser@abc.service", "app-steam@autostart.service",
                  "plasma-ksystemstats.service", "plasma-kwin_wayland.service"}
         processes = {
-            1: {"app-discord-3256.scope"},
-            2: {r"app-brave\x2dbrowser@abc.service"},
-            3: {"app-steam@autostart.service"},
-            4: {"plasma-kwin_wayland.service"},
-            5: {"plasma-ksystemstats.service"},
+            900001: {"app-discord-3256.scope"},
+            900002: {r"app-brave\x2dbrowser@abc.service"},
+            900003: {"app-steam@autostart.service"},
+            900004: {"plasma-kwin_wayland.service"},
+            900005: {"plasma-ksystemstats.service"},
             os.getpid(): {"app-steam@autostart.service"},
         }
         with patch.object(guard, "active_units", return_value=units), \
              patch.object(guard, "pid_units", side_effect=lambda pid: processes.get(pid, set())), \
              patch.object(Path, "exists", return_value=True):
-            groups, unknown = guard.close_plan([(i, f"process{i}", []) for i in range(1, 6)])
+            groups, unknown = guard.close_plan([(i, f"process{i}", []) for i in range(900001, 900006)])
         self.assertEqual(groups, {
             "discord": ["app-discord-3256.scope", "app-discord@autostart.service"],
             "brave": [r"app-brave\x2dbrowser@abc.service"], "stats": ["plasma-ksystemstats.service"],
         })
-        self.assertEqual(unknown, ["process3", "process4"])
+        self.assertEqual(unknown, ["process900003", "process900004"])
+
+    def test_mission_center_group(self):
+        for unit in ("app-io.missioncenter.MissionCenter@abc.service",
+                     "app-missioncenter-123.scope",
+                     "app-mission-center@autostart.service"):
+            self.assertEqual(guard.app_group(unit), "missioncenter")
 
     def test_force_choice_journals_and_closes_only_approved_groups(self):
         with tempfile.TemporaryDirectory() as tmp, \

@@ -9,11 +9,15 @@ Only the actual Laptop2 is configured. The AMD Radeon 780M (65:00.0, PCI
 1002:1900) drives the desktop. RTX 5060 (01:00.0, 10de:2d19) and its HDMI
 audio (01:00.1, 10de:22eb) initially use their native Linux drivers, not
 boot-time VFIO. The stable AMD DRM device is resolved when Plasma starts.
-The NVIDIA framebuffer is disabled. Normal Linux apps and games prefer RTX
-via the session's PRIME defaults (no per-game flags needed). The KWin and
-Plasma service drop-ins and the managed Moonlight/FreeRDP clients use Mesa/AMD.
-Vulkan keeps AMD available as a fallback. While the managed VM runs, new
-applications launched by the systemd user manager prefer AMD.
+The NVIDIA framebuffer is disabled. Ordinary applications, including Qt/GTK
+desktop programs, use Mesa/AMD by default. Steam, Lutris and CurseForge
+automatically set NVIDIA PRIME variables for themselves and their games when
+the RTX is bound to the Linux driver. Their launcher wrappers remove the
+desktop's Mesa/Vulkan filters. When the RTX is not available, they use AMD
+instead. The KWin and Plasma service drop-ins and managed Moonlight/FreeRDP
+clients remain AMD-only. No individual Steam/Lutris/CurseForge game launch
+options are required. Standalone games can use the profile's dynamic
+`nvidia-offload <command>` wrapper.
 Linux Sunshine does not autostart in this profile, but can be started
 manually. The existing profiles keep their GPU settings; a protective hook
 refuses RTX assignment from the normal NVIDIA-first boot, and checks that
@@ -32,13 +36,14 @@ VFIO-Test already owns both functions before allowing a passthrough VM start.
 4. Check `virsh -c qemu:///system dumpxml w11-vfio`: both of the RTX's PCI
    hostdev entries must have `managed='yes'`. Virt-manager normally sets
    this; do not remove or re-add either device unnecessarily.
-5. Launch a Linux game normally. Verify it uses the RTX (applications can
-   still select a GPU themselves). Check that Plasma and Moonlight use AMD.
+5. Launch a Linux game through Steam, Lutris or CurseForge normally. Verify
+   it uses the RTX (applications can still override the GPU selection).
+   Check that Plasma, Brave, Discord and Moonlight use AMD.
 6. While the native game is open, try **Windows VM (Moonlight)** or a
    WinApps shortcut. The expected behavior is a KDE dialog naming visible
    applications holding the RTX. Choose Cancel, save/close the apps and
    Retry, or **Force quit and restore after end** for known application groups.
-   Steam, Discord, Brave, Lutris and CurseForge are closed through their
+   Steam, Discord, Brave, Lutris, CurseForge and Mission Center are closed through their
    active user systemd units. The Plasma panel may briefly restart on AMD;
    the hardware statistics service temporarily skips its NVIDIA probe.
    Unknown apps, other users and the compositor are never force-closed.
@@ -56,10 +61,11 @@ The restoration queue is independent of auto-shutdown ownership and is
 stored in the user's runtime lifecycle directory. The idle manager restores
 apps only once the domain is off and both native drivers are back. A cancelled
 or failed boot also triggers recovery. Apps already reopened by the user
-are not started twice. A process launched from an existing terminal or
-launcher can inherit that process's old GPU environment; new KDE/systemd
-launches follow the temporary manager defaults. Some applications may
-need to be reopened after the GPU changes to pick up the preferred GPU.
+are not started twice. GPU selection happens at launcher start, so an
+AMD-mode launcher opened while the guest owns the RTX must be closed and
+reopened to use NVIDIA after return. GPU monitoring software can still open
+NVIDIA devices directly even with Mesa rendering. Such handles remain
+protected by the guard.
 
 Libvirt owns the actual PCI unbind/reset/rebind transaction. The hook
 requires both functions to be managed, verifies the PCI IDs, IOMMU group,
@@ -84,3 +90,5 @@ The old VFIO-Test or normal boot profile remains available if needed.
 
 Run the guard tests with
 `python3 -m unittest discover -s hosts/laptop2 -p test_vfio_dynamic_guard.py`.
+
+Check the launcher environment with `bash modules/gui/test-prime-launcher.sh`.
