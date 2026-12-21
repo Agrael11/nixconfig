@@ -5,6 +5,7 @@
     (lutris.override {
       extraLibraries = pkgs: [ pkgs.file ];
     })
+    moonlight-qt
     protonup-qt
     mangohud
     gamescope
