@@ -87,6 +87,27 @@ class LifecycleTests(unittest.TestCase):
         ])
         self.assertTrue(self.manager.state()['shutdown_requested'])
 
+    def test_dynamic_gpu_guard_cancel_leaves_vm_off(self):
+        guard = Path(self.tmp.name) / "preflight"
+        guard.touch()
+        with patch.object(vm, "GPU_PREFLIGHT", guard), \
+             patch.object(vm.subprocess, "run", return_value=subprocess.CompletedProcess([], 1)) as run:
+            with self.assertRaisesRegex(RuntimeError, "GPU transfer cancelled"):
+                self.manager.start()
+            run.assert_called_once_with([str(guard), "test-vm"], check=False)
+        self.assertEqual(self.actions, [])
+        self.assertIsNone(self.manager.state())
+
+    def test_dynamic_gpu_guard_success_starts_vm(self):
+        guard = Path(self.tmp.name) / "preflight"
+        guard.touch()
+        with patch.object(vm, "GPU_PREFLIGHT", guard), \
+             patch.object(vm.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run:
+            self.manager.start()
+            self.manager.start()  # A second managed app must not try to detach the GPU.
+            run.assert_called_once_with([str(guard), "test-vm"], check=False)
+        self.assertEqual(self.actions, [('start',)])
+
     def test_manual_boot_not_adopted(self):
         self.current_state = 'running'
         self.current_id = '4'

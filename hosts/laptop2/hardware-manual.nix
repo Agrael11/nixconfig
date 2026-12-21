@@ -140,7 +140,8 @@
   };
 
   boot.kernelPackages = pkgs.linuxPackages_latest;
-  boot.kernelParams = [ "quiet" "nvidia-drm.fbdev=1" ];
+  # Keep the regular and VFIO-Test settings; the dynamic profile turns fbdev off.
+  boot.kernelParams = [ "quiet" "nvidia-drm.fbdev=${toString (config.hardware.nvidia.moduleParams.nvidia-drm.fbdev or 1)}" ];
   # Retain the existing USB/optical initrd support in addition to the detected baseline.
   boot.initrd.availableKernelModules = [ "usbhid" "usb_storage" "sr_mod" ];
 

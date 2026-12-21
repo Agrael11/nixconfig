@@ -5,6 +5,7 @@
     ./cli-modules.nix
     ./gui-modules.nix
     ./vfio-test.nix
+    ./vfio-dynamic.nix
   ];
 
   # Preserve the normal NVIDIA gamescope preference, but let a boot specialisation override it.

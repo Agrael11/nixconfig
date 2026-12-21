@@ -20,6 +20,7 @@ import time
 VIRSH = os.environ.get("WINVM_VIRSH", "/run/current-system/sw/bin/virsh")
 IDLE_SECONDS = 60
 BOOT_SECONDS = 180
+GPU_PREFLIGHT = Path("/run/current-system/sw/bin/windows-vm-gpu-preflight")
 
 
 def config():
@@ -45,10 +46,11 @@ def config():
     return name, values.get("RDP_IP", ""), int(values.get("RDP_PORT") or "3389")
 
 
-def virsh(*args, timeout=30):
+def virsh(*args, timeout=30, capture_stderr=False):
     return subprocess.check_output(
         [VIRSH, "--connect", "qemu:///system", *args], text=True,
         timeout=timeout, env={**os.environ, "LC_ALL": "C"},
+        stderr=subprocess.PIPE if capture_stderr else None,
     ).strip()
 
 
@@ -106,7 +108,16 @@ class Lifecycle:
                     state = self.domain_state()
             if state == "shut off":
                 self.save(None)
-                virsh("start", self.vm, timeout=BOOT_SECONDS)
+                # Only the optional dynamic GPU profile installs this guard.
+                # It may wait for the user to close GPU clients; never kill them.
+                if GPU_PREFLIGHT.is_file():
+                    result = subprocess.run([str(GPU_PREFLIGHT), self.vm], check=False)
+                    if result.returncode:
+                        raise RuntimeError("GPU transfer cancelled or unavailable; run windows-vm-gpu-status")
+                try:
+                    virsh("start", self.vm, timeout=BOOT_SECONDS, capture_stderr=True)
+                except subprocess.CalledProcessError as exc:
+                    raise RuntimeError(f"Could not start {self.vm}: {exc.stderr or exc}") from exc
                 # Only a VM started by this manager is eligible for auto-shutdown.
                 self.save({"id": self.domain_id(), "idle_since": None})
             elif state == "paused":
