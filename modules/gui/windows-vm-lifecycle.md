@@ -18,9 +18,13 @@ and the regular Moonlight client remains available for other hosts.
 - End the stream and close the managed Moonlight window, or end a direct CLI
   stream; the VM stays on as long as a client is holding the shared lifetime
   lock. A detached Store game is not itself a tracked stream process.
-- A VM automatically started by the manager receives a normal libvirt ACPI
-  shutdown request after 60 seconds with no clients (plus the 10-second timer
-  interval). This is never a forced power-off. A manually started domain remains
+- A VM automatically started by the manager receives a graceful shutdown
+  request after 60 seconds with no clients (plus the 10-second timer interval).
+  It prefers the QEMU guest agent and falls back to ACPI if the agent request
+  fails and the VM is still running. Install the QEMU Guest Agent from the
+  virtio-win ISO and add a UNIX socket channel named `org.qemu.guest_agent.0`
+  in virt-manager for reliable guest shutdown. This is never a forced
+  power-off. A manually started domain remains
   running. `windows-vm-keep` cancels automatic shutdown ownership for the current
   VM; it cannot reverse a shutdown request already sent to Windows.
 - Save work before closing a client. The idle guard conservatively checks local

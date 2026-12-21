@@ -2,6 +2,7 @@ import fcntl
 import importlib.util
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -23,6 +24,7 @@ class LifecycleTests(unittest.TestCase):
         self.current_state = 'shut off'
         self.current_id = '-'
         self.actions = []
+        self.agent_available = True
         self.clock = 100.0
         self.fake = patch.object(vm, 'virsh', side_effect=self.virsh)
         self.fake.start()
@@ -46,6 +48,8 @@ class LifecycleTests(unittest.TestCase):
             self.current_id = '5'
         elif action == 'resume':
             self.current_state = 'running'
+        elif action == 'shutdown' and args == ('--mode', 'agent') and not self.agent_available:
+            raise subprocess.CalledProcessError(1, ['virsh', action, name, *args])
         return ''
 
     def test_only_one_start_and_shutdown_after_last_lease(self):
@@ -65,7 +69,23 @@ class LifecycleTests(unittest.TestCase):
         self.clock += 1
         self.manager.idle()
         self.manager.idle()
-        self.assertEqual(self.actions, [('start',), ('shutdown', '--mode', 'acpi')])
+        self.assertEqual(self.actions, [('start',), ('shutdown', '--mode', 'agent')])
+        self.assertTrue(self.manager.state()['shutdown_requested'])
+        self.current_state = 'shut off'
+        self.manager.idle()
+        self.assertIsNone(self.manager.state())
+
+    def test_guest_agent_unavailable_falls_back_to_acpi_once(self):
+        self.agent_available = False
+        self.manager.start()
+        self.manager.idle()
+        self.clock += vm.IDLE_SECONDS
+        self.manager.idle()
+        self.manager.idle()
+        self.assertEqual(self.actions, [
+            ('start',), ('shutdown', '--mode', 'agent'), ('shutdown', '--mode', 'acpi'),
+        ])
+        self.assertTrue(self.manager.state()['shutdown_requested'])
 
     def test_manual_boot_not_adopted(self):
         self.current_state = 'running'
@@ -87,7 +107,7 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(self.actions, [('start',)])
         self.clock += vm.IDLE_SECONDS
         self.manager.idle()
-        self.assertEqual(self.actions[-1], ('shutdown', '--mode', 'acpi'))
+        self.assertEqual(self.actions[-1], ('shutdown', '--mode', 'agent'))
 
     def test_keep_and_manual_restart(self):
         self.manager.start()

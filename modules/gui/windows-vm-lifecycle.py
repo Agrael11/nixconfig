@@ -126,7 +126,7 @@ class Lifecycle:
                 self.save(None)
                 return
             if record.get("shutdown_requested"):
-                return  # Do not repeatedly send ACPI, and never force power off.
+                return  # Do not repeatedly request shutdown, and never force power off.
             try:
                 with lock(self.activity, fcntl.LOCK_EX | fcntl.LOCK_NB):
                     if unmanaged_clients_active():
@@ -135,7 +135,16 @@ class Lifecycle:
                         record["idle_since"] = time.monotonic()
                     elif time.monotonic() - record["idle_since"] >= IDLE_SECONDS:
                         if self.domain_state() == "running":
-                            virsh("shutdown", self.vm, "--mode", "acpi")
+                            print(f"{self.vm}: Requesting graceful shutdown via QEMU guest agent.", flush=True)
+                            try:
+                                virsh("shutdown", self.vm, "--mode", "agent")
+                            except subprocess.CalledProcessError:
+                                # Hosts without an installed/connected agent still
+                                # support normal ACPI shutdown. Do not fall back on
+                                # a timeout: an agent request might already be in progress.
+                                if self.domain_state() == "running":
+                                    print(f"{self.vm}: Guest agent shutdown failed; trying ACPI.", flush=True)
+                                    virsh("shutdown", self.vm, "--mode", "acpi")
                             record["shutdown_requested"] = True
                     self.save(record)
             except BlockingIOError:
