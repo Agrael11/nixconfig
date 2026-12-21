@@ -18,7 +18,6 @@ import tempfile
 import time
 
 VIRSH = os.environ.get("WINVM_VIRSH", "/run/current-system/sw/bin/virsh")
-IDLE_SECONDS = 60
 BOOT_SECONDS = 180
 GPU_PREFLIGHT = Path("/run/current-system/sw/bin/windows-vm-gpu-preflight")
 GPU_RESTORE = Path("/run/current-system/sw/bin/windows-vm-gpu-restore")
@@ -179,17 +178,15 @@ class Lifecycle:
                         raise RuntimeError(f"Could not start {self.vm}: {exc.stderr or exc}") from exc
                     raise
                 # Only a VM started by this manager is eligible for auto-shutdown.
-                self.save({"id": self.domain_id(), "idle_since": None})
+                self.save({"id": self.domain_id()})
             elif state == "paused":
                 virsh("resume", self.vm)
             elif state != "running":
                 raise RuntimeError(f"VM {self.vm} is {state}; inspect it in virt-manager")
-            if record and not record.get("shutdown_requested") and state != "shut off":
-                record["idle_since"] = None
-                self.save(record)
 
-    def idle(self):
-        with lock(self.mutex, fcntl.LOCK_EX):
+    def idle(self, *, nonblocking=False):
+        flags = fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0)
+        with lock(self.mutex, flags):
             record = self.state()
             if not record and not self.restore_path.exists():
                 return
@@ -206,27 +203,23 @@ class Lifecycle:
                 return  # Do not repeatedly request shutdown, and never force power off.
             try:
                 with lock(self.activity, fcntl.LOCK_EX | fcntl.LOCK_NB):
-                    if unmanaged_clients_active():
-                        record["idle_since"] = None
-                    elif record.get("idle_since") is None:
-                        record["idle_since"] = time.monotonic()
-                    elif time.monotonic() - record["idle_since"] >= IDLE_SECONDS:
+                    if unmanaged_clients_active() or self.domain_state() != "running":
+                        return
+                    print(f"{self.vm}: Requesting graceful shutdown via QEMU guest agent.", flush=True)
+                    try:
+                        virsh("shutdown", self.vm, "--mode", "agent")
+                    except subprocess.CalledProcessError:
+                        # Hosts without an installed/connected agent still
+                        # support normal ACPI shutdown. Do not fall back on
+                        # a timeout: an agent request might already be in progress.
                         if self.domain_state() == "running":
-                            print(f"{self.vm}: Requesting graceful shutdown via QEMU guest agent.", flush=True)
-                            try:
-                                virsh("shutdown", self.vm, "--mode", "agent")
-                            except subprocess.CalledProcessError:
-                                # Hosts without an installed/connected agent still
-                                # support normal ACPI shutdown. Do not fall back on
-                                # a timeout: an agent request might already be in progress.
-                                if self.domain_state() == "running":
-                                    print(f"{self.vm}: Guest agent shutdown failed; trying ACPI.", flush=True)
-                                    virsh("shutdown", self.vm, "--mode", "acpi")
-                            record["shutdown_requested"] = True
+                            print(f"{self.vm}: Guest agent shutdown failed; trying ACPI.", flush=True)
+                            virsh("shutdown", self.vm, "--mode", "acpi")
+                    record.pop("idle_since", None)  # Migrate state from older versions.
+                    record["shutdown_requested"] = True
                     self.save(record)
             except BlockingIOError:
-                record["idle_since"] = None
-                self.save(record)
+                return  # Another managed client is still active.
 
     def keep(self):
         with lock(self.mutex, fcntl.LOCK_EX):
@@ -237,7 +230,7 @@ def unmanaged_clients_active():
     # Conservatively keep the VM alive for any local FreeRDP/Moonlight process,
     # including a stream opened in the ordinary client or an old shortcut.
     for proc in Path("/proc").iterdir():
-        if not proc.name.isdigit():
+        if not proc.name.isdigit() or proc.name == str(os.getpid()):
             continue
         try:
             if proc.stat().st_uid != os.getuid():
@@ -305,17 +298,27 @@ def launch(mode, command, args):
     manager = Lifecycle(vm)
     # Both launchers use one shared lifetime lock; the idle worker needs its
     # exclusive counterpart. Pass the FD to the child to survive wrapper exit.
-    with lock(manager.activity, fcntl.LOCK_SH) as fd:
-        manager.start()
-        if mode == "winapps":
-            wait_for_port(vm, rdp_host, rdp_port)
-            argv = [command, *args]
-        else:
-            host = wait_for_port(vm, os.environ.get("WINVM_SUNSHINE_HOST", ""), 47989)
-            # With no app name, open the usual Moonlight library. An explicit
-            # app uses Moonlight's stream CLI and exits when streaming ends.
-            argv = [command, "stream", host, " ".join(args)] if args else [command]
-        return subprocess.call(argv, pass_fds=(fd,), env=client_environment(GPU_PREFLIGHT.is_file()))
+    try:
+        with lock(manager.activity, fcntl.LOCK_SH) as fd:
+            manager.start()
+            if mode == "winapps":
+                wait_for_port(vm, rdp_host, rdp_port)
+                argv = [command, *args]
+            else:
+                host = wait_for_port(vm, os.environ.get("WINVM_SUNSHINE_HOST", ""), 47989)
+                # With no app name, open the usual Moonlight library. An explicit
+                # app uses Moonlight's stream CLI and exits when streaming ends.
+                argv = [command, "stream", host, " ".join(args)] if args else [command]
+            return subprocess.call(argv, pass_fds=(fd,), env=client_environment(GPU_PREFLIGHT.is_file()))
+    finally:
+        # Release our activity lease first. If another client still holds one,
+        # or a launch is in progress, the periodic worker will check again.
+        try:
+            manager.idle(nonblocking=True)
+        except BlockingIOError:
+            pass
+        except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as exc:
+            print(f"{vm}: Idle shutdown check failed; will retry: {exc}", file=sys.stderr)
 
 
 def migrate_shortcuts():

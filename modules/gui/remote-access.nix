@@ -64,8 +64,8 @@ in {
     systemd.user.timers.windows-vm-idle = {
       Unit.Description = "Check WinApps and Moonlight VM lifetime";
       Timer = {
-        OnStartupSec = "30s";
-        OnUnitActiveSec = "10s";
+        OnStartupSec = "2s";
+        OnUnitInactiveSec = "2s";
         AccuracySec = "1s";
         Unit = "windows-vm-idle.service";
       };

@@ -62,12 +62,7 @@ class LifecycleTests(unittest.TestCase):
                 self.manager.idle()
             self.manager.idle()
         self.assertEqual(self.actions, [('start',)])
-        self.manager.idle()
-        self.clock += vm.IDLE_SECONDS - 1
-        self.manager.idle()
-        self.assertEqual(self.actions, [('start',)])
-        self.clock += 1
-        self.manager.idle()
+        self.manager.idle()  # No grace period after the last lease.
         self.manager.idle()
         self.assertEqual(self.actions, [('start',), ('shutdown', '--mode', 'agent')])
         self.assertTrue(self.manager.state()['shutdown_requested'])
@@ -78,8 +73,6 @@ class LifecycleTests(unittest.TestCase):
     def test_guest_agent_unavailable_falls_back_to_acpi_once(self):
         self.agent_available = False
         self.manager.start()
-        self.manager.idle()
-        self.clock += vm.IDLE_SECONDS
         self.manager.idle()
         self.manager.idle()
         self.assertEqual(self.actions, [
@@ -187,16 +180,14 @@ class LifecycleTests(unittest.TestCase):
         self.manager.idle()
         self.assertEqual(self.actions, [])
 
-    def test_external_client_blocks_shutdown_and_restarts_idle_timer(self):
+    def test_external_client_blocks_shutdown_until_it_exits(self):
         self.manager.start()
-        self.manager.idle()
-        self.clock += 100
         self.clients.return_value = True
         self.manager.idle()
-        self.clients.return_value = False
+        self.clock += 100
         self.manager.idle()
         self.assertEqual(self.actions, [('start',)])
-        self.clock += vm.IDLE_SECONDS
+        self.clients.return_value = False
         self.manager.idle()
         self.assertEqual(self.actions[-1], ('shutdown', '--mode', 'agent'))
 
@@ -224,6 +215,7 @@ class LifecycleTests(unittest.TestCase):
             self.assertIsNone(vm.config())
 
     def test_moonlight_direct_and_winapps_share_vm(self):
+        self.clients.return_value = True  # A separate client keeps the VM alive.
         with patch.object(vm, 'config', return_value=('test-vm', '', 3389)), \
              patch.object(vm, 'wait_for_port', return_value='192.168.122.240') as wait, \
              patch.object(vm.subprocess, 'call', return_value=0) as call:
@@ -236,6 +228,37 @@ class LifecycleTests(unittest.TestCase):
             self.assertEqual(call.call_args.kwargs['env']['WINAPPS_VM_MANAGED'], '1')
             self.assertEqual(wait.call_args.args[-1], 3389)
         self.assertEqual(self.actions, [('start',)])
+
+    def test_final_managed_client_exit_requests_immediate_shutdown(self):
+        for mode, args in [('winapps', ['windows']), ('moonlight', ['Desktop'])]:
+            with self.subTest(mode=mode):
+                self.current_state = 'shut off'
+                self.current_id = '-'
+                self.actions.clear()
+                with patch.object(vm, 'config', return_value=('test-vm', '', 3389)), \
+                     patch.object(vm, 'wait_for_port', return_value='192.168.122.240'), \
+                     patch.object(vm.subprocess, 'call', return_value=0):
+                    self.assertEqual(vm.launch(mode, '/bin/client', args), 0)
+                self.assertEqual(self.actions, [('start',), ('shutdown', '--mode', 'agent')])
+
+    def test_launch_exit_does_not_shutdown_with_another_lease(self):
+        with patch.object(vm, 'config', return_value=('test-vm', '', 3389)), \
+             patch.object(vm, 'wait_for_port', return_value='192.168.122.240'), \
+             patch.object(vm.subprocess, 'call', return_value=0):
+            with vm.lock(self.manager.activity, fcntl.LOCK_SH):
+                vm.launch('winapps', '/bin/winapps', ['windows'])
+                self.assertEqual(self.actions, [('start',)])
+        self.manager.idle()
+        self.assertEqual(self.actions, [('start',), ('shutdown', '--mode', 'agent')])
+
+    def test_nonblocking_idle_does_not_wait_for_start_mutex(self):
+        self.manager.start()
+        with vm.lock(self.manager.mutex, fcntl.LOCK_EX):
+            with self.assertRaises(BlockingIOError):
+                self.manager.idle(nonblocking=True)
+        self.assertEqual(self.actions, [('start',)])
+        self.manager.idle()
+        self.assertEqual(self.actions, [('start',), ('shutdown', '--mode', 'agent')])
 
     def test_nonlibvirt_winapps_passthrough(self):
         with patch.object(vm, 'config', return_value=None), \
