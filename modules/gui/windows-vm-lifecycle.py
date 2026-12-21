@@ -22,6 +22,8 @@ IDLE_SECONDS = 60
 BOOT_SECONDS = 180
 GPU_PREFLIGHT = Path("/run/current-system/sw/bin/windows-vm-gpu-preflight")
 GPU_RESTORE = Path("/run/current-system/sw/bin/windows-vm-gpu-restore")
+GPU_MODE = Path("/run/current-system/sw/bin/windows-vm-gpu-mode")
+VIRTUAL_GPU = 42
 
 
 def client_environment(dynamic):
@@ -110,6 +112,37 @@ class Lifecycle:
         if subprocess.run([str(GPU_RESTORE), str(self.restore_path)], check=False).returncode:
             raise RuntimeError("GPU application recovery pending; will retry after shutdown")
 
+    def prepare_gpu(self):
+        # The offline modes are unique to Laptop2's w11-vfio domain. Other
+        # hosts and domains retain their existing launcher behavior.
+        mode_supported = GPU_MODE.is_file() and self.vm == "w11-vfio"
+        mode = "passthrough"
+        if mode_supported:
+            profile = subprocess.check_output([str(GPU_MODE), "capability"],
+                                              text=True, timeout=10).strip()
+            if profile not in ("normal", "static", "dynamic"):
+                raise RuntimeError("Unknown Laptop2 GPU boot profile")
+            if profile == "normal" or os.environ.get("WINVM_GPU_MODE") == "virtual":
+                mode = "virtual"
+            elif profile == "dynamic" and not GPU_PREFLIGHT.is_file():
+                raise RuntimeError("Missing dynamic GPU preflight helper")
+        else:
+            profile = None
+
+        if mode != "virtual" and GPU_PREFLIGHT.is_file() and profile != "static":
+            result = subprocess.run([str(GPU_PREFLIGHT), self.vm,
+                                     str(self.restore_path)], check=False)
+            if result.returncode == VIRTUAL_GPU and mode_supported:
+                mode = "virtual"
+            elif result.returncode:
+                raise RuntimeError("GPU transfer cancelled or unavailable; run windows-vm-gpu-status")
+        if mode_supported:
+            if mode == "virtual":
+                # A user can choose virtual GPU even after approving closure of
+                # some blockers; restore them before starting this GPU-less VM.
+                self.restore_apps()
+            subprocess.run([str(GPU_MODE), "set", self.vm, mode], check=True)
+
     def domain_state(self):
         return virsh("domstate", self.vm)
 
@@ -134,13 +167,7 @@ class Lifecycle:
                 self.save(None)
                 self.restore_apps()
                 try:
-                    # Shared WinApps/Moonlight preflight; recovery is journaled
-                    # independently of the VM's auto-shutdown ownership.
-                    if GPU_PREFLIGHT.is_file():
-                        result = subprocess.run([str(GPU_PREFLIGHT), self.vm,
-                                                 str(self.restore_path)], check=False)
-                        if result.returncode:
-                            raise RuntimeError("GPU transfer cancelled or unavailable; run windows-vm-gpu-status")
+                    self.prepare_gpu()
                     virsh("start", self.vm, timeout=BOOT_SECONDS, capture_stderr=True)
                 except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
                     try:

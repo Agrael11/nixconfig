@@ -53,25 +53,33 @@ class DynamicGuardTests(unittest.TestCase):
 
     def test_root_hook_refuses_busy_gpu(self):
         with patch.object(guard, "validate_hardware"), \
+             patch.object(guard, "suspend_openrgb") as suspend, \
+             patch.object(guard, "request_openrgb_restore") as restore, \
              patch.object(guard, "device_nodes", return_value={}), \
              patch.object(guard, "holders", return_value=[(123, "game.exe", ["/dev/nvidia0"])]):
             with self.assertRaisesRegex(RuntimeError, r"game.exe \(PID 123\)"):
                 guard.hook(PREPARE, VALID)
+            suspend.assert_called_once_with(guard.VM)
+            restore.assert_called_once_with(guard.VM)
 
     def test_root_hook_allows_free_gpu(self):
         with patch.object(guard, "validate_hardware") as validate, \
+             patch.object(guard, "suspend_openrgb") as suspend, \
              patch.object(guard, "device_nodes", return_value={}), \
              patch.object(guard, "holders", return_value=[]):
             guard.hook(PREPARE, VALID)
             validate.assert_called_once_with()
+            suspend.assert_called_once_with(guard.VM)
 
     def test_release_checks_host_driver_without_calling_libvirt(self):
         with patch.object(guard, "driver", side_effect=["nvidia", "snd_hda_intel"]), \
+             patch.object(guard, "request_openrgb_restore") as restore, \
              patch.object(guard.subprocess, "run") as call, \
              patch.object(guard.syslog, "syslog") as log:
             guard.hook(["w11-vfio", "release", "end", "-"], VALID)
             call.assert_not_called()
             log.assert_not_called()
+            restore.assert_called_once_with(guard.VM)
 
     def test_holders_matches_character_device_fds_not_paths(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -89,7 +97,7 @@ class DynamicGuardTests(unittest.TestCase):
              patch.object(guard, "validate_hardware") as validate, \
              patch.object(guard, "device_nodes", return_value={}), \
              patch.object(guard, "holders", side_effect=[busy, []]), \
-             patch.object(guard.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as call:
+             patch.object(guard.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout="retry")) as call:
             self.assertEqual(guard.preflight(guard.VM, "kdialog"), 0)
             self.assertEqual(validate.call_count, 2)
             self.assertIn("Retry", call.call_args.args[0])
@@ -149,7 +157,7 @@ class DynamicGuardTests(unittest.TestCase):
              patch.object(guard, "prefer_amd"), \
              patch.object(guard, "systemctl") as ctl, \
              patch.object(guard.time, "sleep"), \
-             patch.object(guard.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run:
+             patch.object(guard.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout="force")) as run:
             path = Path(tmp) / "restore.json"
             self.assertEqual(guard.preflight(guard.VM, "kdialog", str(path)), 0)
             self.assertIn("Force quit and restore after end", run.call_args.args[0])
@@ -199,6 +207,66 @@ class DynamicGuardTests(unittest.TestCase):
                 ("daemon-reload",), ("restart", "plasma-ksystemstats.service"),
                 ("daemon-reload",), ("restart", "plasma-ksystemstats.service"),
             ])
+
+    def test_virtual_choice_does_not_close_or_change_apps(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.dict(os.environ, {"WAYLAND_DISPLAY": "wayland-0"}), \
+             patch.object(guard, "validate_hardware"), \
+             patch.object(guard, "device_nodes", return_value={}), \
+             patch.object(guard, "holders", return_value=[(123, "steam", [])]), \
+             patch.object(guard, "close_plan", return_value=({"steam": ["app-steam@autostart.service"]}, [])), \
+             patch.object(guard, "close_groups") as close, \
+             patch.object(guard, "prefer_amd") as amd, \
+             patch.object(guard.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout="virtual")):
+            path = Path(tmp) / "restore.json"
+            self.assertEqual(guard.preflight(guard.VM, "kdialog", str(path)), guard.VIRTUAL_GPU)
+            self.assertFalse(path.exists())
+            close.assert_not_called()
+            amd.assert_not_called()
+
+    def test_plasma_mask_reverted_after_shutdown(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.dict(os.environ, {"XDG_RUNTIME_DIR": tmp}), \
+             patch.object(guard, "driver", side_effect=["nvidia", "snd_hda_intel"]), \
+             patch.object(guard, "systemctl") as ctl:
+            path = Path(tmp) / "restore.json"
+            guard.close_groups({"plasma": ["plasma-plasmashell.service"]}, path, "/stub")
+            self.assertIn("InaccessiblePaths=-/dev/nvidia0", guard.plasma_dropin().read_text())
+            self.assertEqual(guard.restore(path), 0)
+            self.assertFalse(guard.plasma_dropin().exists())
+            self.assertEqual([x.args for x in ctl.call_args_list], [
+                ("daemon-reload",), ("restart", "plasma-plasmashell.service"),
+                ("daemon-reload",), ("restart", "plasma-plasmashell.service"),
+            ])
+
+    def test_openrgb_restored_only_after_release_and_native_drivers(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(guard, "RGB_STATE", Path(tmp) / "rgb.json"), \
+             patch.object(guard, "RGB_LOCK", Path(tmp) / "rgb.lock"), \
+             patch.object(guard, "root_ctl", return_value=subprocess.CompletedProcess([], 0)) as ctl, \
+             patch.object(guard, "driver", side_effect=["vfio-pci", "vfio-pci", "nvidia", "snd_hda_intel"]):
+            guard.suspend_openrgb(guard.VM)
+            self.assertTrue(guard.RGB_STATE.exists())
+            guard.recover_openrgb()  # No release request yet.
+            guard.request_openrgb_restore(guard.VM)  # Still VFIO owned.
+            self.assertTrue(guard.RGB_STATE.exists())
+            guard.recover_openrgb()  # Now native drivers are back.
+            self.assertFalse(guard.RGB_STATE.exists())
+            self.assertEqual([call.args for call in ctl.call_args_list], [
+                ("is-active", "--quiet", guard.RGB_UNIT),
+                ("stop", guard.RGB_UNIT), ("start", guard.RGB_UNIT),
+            ])
+
+    def test_inactive_openrgb_is_not_started(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(guard, "RGB_STATE", Path(tmp) / "rgb.json"), \
+             patch.object(guard, "RGB_LOCK", Path(tmp) / "rgb.lock"), \
+             patch.object(guard, "root_ctl", return_value=subprocess.CompletedProcess([], 3)) as ctl:
+            guard.suspend_openrgb(guard.VM)
+            guard.request_openrgb_restore(guard.VM)
+            self.assertFalse(guard.RGB_STATE.exists())
+            ctl.assert_called_once_with("is-active", "--quiet", guard.RGB_UNIT, check=False)
+
 
 
 if __name__ == "__main__":

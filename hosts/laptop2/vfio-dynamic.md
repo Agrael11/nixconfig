@@ -28,6 +28,34 @@ manually. The existing profiles keep their GPU settings; a protective hook
 refuses RTX assignment from the normal NVIDIA-first boot, and checks that
 VFIO-Test already owns both functions before allowing a passthrough VM start.
 
+## One Windows installation, two graphics modes
+
+The launchers select a mode for the existing `w11-vfio` domain only when it
+is fully shut off. No second VM or qcow2 is created. The domain UUID,
+virtual disk, firmware/NVRAM, TPM, NIC/MAC and QEMU guest-agent channel stay
+unchanged. In virtual mode the two NVIDIA PCI functions are removed from
+the persistent domain XML and a QXL adapter is added. No SPICE display server
+is added. The original graphics and hostdev XML, including guest PCI
+addresses, is retained in namespaced libvirt metadata and restored when
+passthrough is selected. An original XML recovery copy is saved under
+`~/.local/state/windows-vm-lifecycle/w11-vfio-original.xml` (or
+`$XDG_STATE_HOME`). A managed-save state must be resumed and Windows shut
+down before switching modes.
+
+- Normal boot: use virtual GPU automatically; all Linux GPU use is unchanged.
+- VFIO-Test: use RTX passthrough automatically; it is assigned at boot.
+- VFIO-Dynamic: try RTX passthrough, ask if applications block it, or use the
+  virtual GPU instead. The virtual choice does not close blocking apps. If
+  apps were already closed before choosing virtual, restore them first.
+
+Both WinApps and Moonlight share this selection. Virtual graphics are for
+Office and RDP/WinApps; they do not supply NVIDIA CUDA/NVENC. Sunshine in
+virtual mode requires a usable software encoder/display and is not
+guaranteed to stream. A running guest retains its selected hardware until
+it is shut down, so a second launcher never hot-switches the GPU beneath
+an existing Windows session. To request virtual mode explicitly at the next
+cold start, use `WINVM_GPU_MODE=virtual winapps windows`.
+
 ## First boot and validation
 
 1. Save your work and shut down the Windows guest gracefully.
@@ -47,11 +75,16 @@ VFIO-Test already owns both functions before allowing a passthrough VM start.
 6. While the native game is open, try **Windows VM (Moonlight)** or a
    WinApps shortcut. The expected behavior is a KDE dialog naming visible
    applications holding the RTX. Choose Cancel, save/close the apps and
-   Retry, or **Force quit and restore after end** for known application groups.
+   Retry, **Use virtual GPU**, or **Force quit and restore after end** for
+   known application groups. The virtual choice is the default in the menu.
    Steam, Discord, Brave, Lutris, CurseForge, Mission Center, Blender and Resolve
    are closed through their
-   active user systemd units. The Plasma panel may briefly restart on AMD;
-   the hardware statistics service temporarily skips its NVIDIA probe.
+   active user systemd units. The Plasma panel may briefly restart on AMD
+   with NVIDIA device nodes masked only in its service namespace, because
+   CUDA/NVML discovery can open RTX devices even when the panel renders with
+   Mesa. The hardware statistics service temporarily skips its NVIDIA probe.
+   The privileged hook stops the root OpenRGB server before detaching the
+   RTX and restores it after release, only if it was active beforehand.
    Unknown apps, other users and the compositor are never force-closed.
    Unsaved files, running games and exact window state cannot be restored.
    A root hook repeats the device checks before libvirt detaches the GPU.
@@ -98,3 +131,10 @@ Run the guard tests with
 `python3 -m unittest discover -s hosts/laptop2 -p test_vfio_dynamic_guard.py`.
 
 Check the launcher environment with `bash modules/gui/test-prime-launcher.sh`.
+
+The root OpenRGB recovery timer retries a requested restoration if the
+native drivers are not ready immediately. The privileged hook does not
+call the libvirt API from within libvirt.
+
+Mode/guard tests:
+`python3 -m unittest discover -s hosts/laptop2 -p 'test_vfio*.py'`.

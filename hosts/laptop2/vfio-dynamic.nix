@@ -25,6 +25,12 @@ let
   gpuRestore = pkgs.writeShellScriptBin "windows-vm-gpu-restore" ''
     exec ${python} ${guard} restore "$1"
   '';
+  gpuMode = pkgs.writeShellScriptBin "windows-vm-gpu-mode" ''
+    exec ${python} ${./vfio-mode.py} "$@"
+  '';
+  rgbRecovery = pkgs.writeShellScript "laptop2-vfio-rgb-recovery" ''
+    exec ${python} ${guard} restore-openrgb
+  '';
   gpuStatus = pkgs.writeShellScriptBin "windows-vm-gpu-status" ''
     exec ${python} ${guard} status
   '';
@@ -38,12 +44,17 @@ let
     exec ${python} ${guard} hook-static "$@"
   '';
 in {
+  environment.systemPackages = [ gpuMode ];
+  environment.etc."windows-vm-gpu-profile".text = lib.mkDefault "normal";
+  specialisation.VFIO-Test.configuration.environment.etc."windows-vm-gpu-profile".text = lib.mkForce "static";
+
   # The normal NVIDIA-first session must not unexpectedly lose its GPU.
   # The old static profile is allowed only if VFIO already owns both functions.
   virtualisation.libvirtd.hooks.qemu."10-laptop2-vfio-guard" = lib.mkDefault normalHook;
   specialisation.VFIO-Test.configuration.virtualisation.libvirtd.hooks.qemu."10-laptop2-vfio-guard" = lib.mkForce staticHook;
 
   specialisation.VFIO-Dynamic.configuration = {
+    environment.etc."windows-vm-gpu-profile".text = lib.mkForce "dynamic";
     # The eDP panel is on 65:00.0 (decimal PCI bus 101), not on the RTX.
     boot.initrd.kernelModules = [ "amdgpu" ];
     hardware.nvidia = {
@@ -98,6 +109,21 @@ in {
     services.sunshine.autoStart = lib.mkForce false;
 
     environment.systemPackages = [ gpuPreflight gpuRestore gpuStatus prime.offload ];
+
+    # release/end restores OpenRGB immediately. Retry if the driver returned
+    # slowly or the first restart failed; never restart it while VFIO owns RTX.
+    systemd.services.laptop2-vfio-rgb-recovery = {
+      description = "Recover OpenRGB after a dynamic GPU session";
+      unitConfig.ConditionPathExists = "/run/laptop2-vfio-openrgb.json";
+      serviceConfig = {
+        Type = "oneshot";
+        ExecStart = "${rgbRecovery}";
+      };
+    };
+    systemd.timers.laptop2-vfio-rgb-recovery = {
+      wantedBy = [ "timers.target" ];
+      timerConfig.OnCalendar = "minutely";
+    };
     # prepare/begin runs before libvirt detaches host devices. Never call
     # virsh from the hook: libvirt itself is waiting for its completion.
     virtualisation.libvirtd.hooks.qemu."10-laptop2-vfio-guard" = lib.mkForce gpuHook;

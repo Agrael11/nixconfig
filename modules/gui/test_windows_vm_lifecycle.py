@@ -108,6 +108,34 @@ class LifecycleTests(unittest.TestCase):
             run.assert_called_once_with([str(guard), "test-vm", str(self.manager.restore_path)], check=False)
         self.assertEqual(self.actions, [('start',)])
 
+    def test_laptop2_virtual_fallback_does_not_keep_apps_closed(self):
+        manager = vm.Lifecycle("w11-vfio")
+        mode = Path(self.tmp.name) / "mode"
+        guard = Path(self.tmp.name) / "preflight"
+        mode.touch()
+        guard.touch()
+        with patch.object(vm, "GPU_MODE", mode), patch.object(vm, "GPU_PREFLIGHT", guard), \
+             patch.object(vm.subprocess, "check_output", return_value="dynamic"), \
+             patch.object(vm.subprocess, "run", side_effect=[
+                 subprocess.CompletedProcess([], vm.VIRTUAL_GPU), subprocess.CompletedProcess([], 0)
+             ]) as run, patch.object(manager, "restore_apps") as restore:
+            manager.prepare_gpu()
+            restore.assert_called_once_with()
+            self.assertEqual(run.call_args_list[0].args[0], [str(guard), "w11-vfio", str(manager.restore_path)])
+            self.assertEqual(run.call_args_list[1].args[0], [str(mode), "set", "w11-vfio", "virtual"])
+
+    def test_laptop2_static_and_normal_profiles_select_expected_mode(self):
+        manager = vm.Lifecycle("w11-vfio")
+        mode = Path(self.tmp.name) / "mode"
+        mode.touch()
+        for profile, expected in (("normal", "virtual"), ("static", "passthrough")):
+            with patch.object(vm, "GPU_MODE", mode), \
+                 patch.object(vm.subprocess, "check_output", return_value=profile), \
+                 patch.object(vm.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run:
+                manager.prepare_gpu()
+                run.assert_called_once_with([str(mode), "set", "w11-vfio", expected], check=True)
+
+
     def test_recover_after_cancel_even_without_vm_ownership(self):
         guard = Path(self.tmp.name) / "preflight"
         guard.touch()

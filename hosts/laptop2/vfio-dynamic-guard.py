@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Guard and user-authorized application handoff for Laptop2 RTX passthrough."""
 
+import contextlib
+import fcntl
 import html
 import json
 import os
@@ -22,6 +24,10 @@ PCI = Path("/sys/bus/pci/devices")
 SYS = Path("/sys/class")
 DEV = Path("/dev")
 VM = "w11-vfio"
+RGB_STATE = Path("/run/laptop2-vfio-openrgb.json")
+RGB_LOCK = Path("/run/laptop2-vfio-openrgb.lock")
+RGB_UNIT = "openrgb.service"
+VIRTUAL_GPU = 42
 
 
 def driver(bdf):
@@ -155,6 +161,59 @@ def other_profile_hook(mode, args, xml):
         raise RuntimeError("VFIO-Test requires both RTX functions already bound to vfio-pci at boot")
 
 
+def root_ctl(*args, check=True):
+    return subprocess.run([str(SYSTEM_BIN / "systemctl"), "--system", *args],
+                          check=check, text=True, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, timeout=30)
+
+
+@contextlib.contextmanager
+def rgb_lock():
+    with RGB_LOCK.open("a+b") as fd:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+
+
+def suspend_openrgb(vm):
+    # This is the one explicitly configured root service that probes the RTX.
+    # Do not stop other system services or RGB instances on other profiles.
+    if vm != VM:
+        return
+    with rgb_lock():
+        previous = queue_load(RGB_STATE)
+        active = root_ctl("is-active", "--quiet", RGB_UNIT, check=False).returncode
+        if active not in (0, 3, 4):
+            raise RuntimeError("Could not check the OpenRGB service")
+        if previous or active == 0:
+            queue_save(RGB_STATE, {"restore_requested": False})
+            if active == 0:
+                root_ctl("stop", RGB_UNIT)
+
+
+def _restore_openrgb_locked():
+    pending = queue_load(RGB_STATE)
+    if not pending or not pending.get("restore_requested"):
+        return
+    if (driver(GPU), driver(AUDIO)) != ("nvidia", "snd_hda_intel"):
+        return  # The root timer retries only AFTER release or failed prepare.
+    root_ctl("start", RGB_UNIT)
+    queue_save(RGB_STATE, {})
+
+
+def request_openrgb_restore(vm):
+    if vm != VM:
+        return
+    with rgb_lock():
+        if queue_load(RGB_STATE):
+            queue_save(RGB_STATE, {"restore_requested": True})
+            _restore_openrgb_locked()
+
+
+def recover_openrgb():
+    with rgb_lock():
+        _restore_openrgb_locked()
+
+
 def hook(args, xml):
     if len(args) < 3 or args[1:3] not in [["prepare", "begin"], ["release", "end"]]:
         return
@@ -167,13 +226,27 @@ def hook(args, xml):
         if (driver(GPU), driver(AUDIO)) != ("nvidia", "snd_hda_intel"):
             syslog.syslog(syslog.LOG_WARNING,
                           f"Laptop2 VFIO: inspect device reattachment: {driver(GPU)}/{driver(AUDIO)}")
+        try:
+            request_openrgb_restore(args[0])
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            syslog.syslog(syslog.LOG_WARNING, f"Laptop2 VFIO: OpenRGB recovery pending: {exc}")
         return
     validate_assignment(found)
     validate_hardware()
-    blockers = holders(device_nodes())
-    if blockers:
-        raise RuntimeError("NVIDIA GPU is in use; close these processes before starting the VM:\n"
-                           + describe(blockers))
+    try:
+        suspend_openrgb(args[0])
+        blockers = holders(device_nodes())
+        if blockers:
+            raise RuntimeError("NVIDIA GPU is in use; close these processes before starting the VM:\n"
+                               + describe(blockers))
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        # If preparing this VM fails before libvirt takes the PCI devices,
+        # undo the OpenRGB stop immediately (or let recovery retry).
+        try:
+            request_openrgb_restore(args[0])
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            syslog.syslog(syslog.LOG_WARNING, f"Laptop2 VFIO: OpenRGB recovery pending: {exc}")
+        raise
 
 
 # Only known, restartable desktop groups. Never signal arbitrary PIDs, KWin,
@@ -195,6 +268,9 @@ SYSTEM_APPS = {
 }
 SYSTEM_BIN = Path("/run/current-system/sw/bin")
 STATS_DROPIN = "95-windows-vm-gpu.conf"
+PLASMA_DROPIN = "95-windows-vm-gpu.conf"
+PLASMA_MASK = ("InaccessiblePaths=-/dev/nvidia0 -/dev/nvidiactl -/dev/nvidia-uvm "
+               "-/dev/nvidia-uvm-tools -/dev/nvidia-modeset -/dev/nvidia-caps")
 AMD_ENV = {
     "__NV_PRIME_RENDER_OFFLOAD": None,
     "__NV_PRIME_RENDER_OFFLOAD_PROVIDER": None,
@@ -282,15 +358,24 @@ def stats_dropin():
             (SYSTEM_APPS["stats"] + ".d") / STATS_DROPIN)
 
 
+def plasma_dropin():
+    return (Path(os.environ["XDG_RUNTIME_DIR"]) / "systemd/user" /
+            (SYSTEM_APPS["plasma"] + ".d") / PLASMA_DROPIN)
+
+
 def close_groups(groups, path, smi_stub):
     queue = queue_load(path)
-    for group, units in groups.items():
+    # Stop/reconfigure hardware monitoring before restarting the desktop panel.
+    for group in sorted(groups, key=lambda group: (group != "stats", group == "plasma")):
+        units = groups[group]
         if group in queue:
             # Do not repeatedly restart a service that failed to release its
             # handles; leave the blocker visible for manual intervention.
             continue
         if group == "stats" and stats_dropin().exists():
             raise RuntimeError("Unexpected existing NVIDIA monitoring override; inspect " + str(stats_dropin()))
+        if group == "plasma" and plasma_dropin().exists():
+            raise RuntimeError("Unexpected existing Plasma GPU override; inspect " + str(plasma_dropin()))
         queue[group] = {"units": units}
         queue_save(path, queue)  # Write recovery information BEFORE changing anything.
         if group == "stats":
@@ -301,7 +386,12 @@ def close_groups(groups, path, smi_stub):
             systemctl("daemon-reload")
             systemctl("restart", SYSTEM_APPS[group])
         elif group == "plasma":
-            # The dynamic profile already pins this service to Mesa.
+            # Mesa rendering alone does not prevent CUDA/NVML enumeration.
+            # Mask only NVIDIA character devices in the panel's namespace.
+            dropin = plasma_dropin()
+            dropin.parent.mkdir(parents=True, exist_ok=True)
+            dropin.write_text("[Service]\n" + PLASMA_MASK + "\n")
+            systemctl("daemon-reload")
             systemctl("restart", SYSTEM_APPS[group])
         else:
             systemctl("stop", *units)
@@ -347,8 +437,9 @@ def restore(path):
                 systemctl("daemon-reload")
                 systemctl("restart", SYSTEM_APPS[group])
             elif group == "plasma":
-                # Plasma was restarted on AMD and stays there by design.
-                systemctl("start", SYSTEM_APPS[group])
+                plasma_dropin().unlink(missing_ok=True)
+                systemctl("daemon-reload")
+                systemctl("restart", SYSTEM_APPS[group])
             elif group in APPS:
                 if not any(app_group(unit) == group for unit in active_units()):
                     # Stable original autostart units retain the user's settings.
@@ -378,43 +469,53 @@ def preflight(vm, dialog, queue_path=None, smi_stub=""):
         return 0
     path = Path(queue_path) if queue_path else None
     while True:
-        validate_hardware()
-        blockers = holders(device_nodes())
-        if not blockers:
+        try:
+            validate_hardware()
+            blockers = holders(device_nodes())
+            problem = None
+        except (RuntimeError, OSError) as exc:
+            blockers = []
+            problem = str(exc)
+        if not blockers and problem is None:
             if path:
                 prefer_amd(path)
             return 0
-        message = "These applications are blocking RTX 5060 passthrough:\n" + describe(blockers)
+        message = ("RTX passthrough is unavailable: " + problem if problem else
+                   "These applications are blocking RTX 5060 passthrough:\n" +
+                   "\n".join(f"{name} (PID {pid})" for pid, name, _ in blockers))
         if not (os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY")):
             print(message, file=sys.stderr)
             return 1
-        groups, unknown = close_plan(blockers) if path else ({}, [])
+        groups, unknown = close_plan(blockers) if path and blockers else ({}, [])
         if path:
             groups = {key: units for key, units in groups.items() if key not in queue_load(path)}
-        command = [dialog, "--title", "NVIDIA GPU is in use"]
         if groups:
-            message += ("\n\nForce quit and restore after end: " + ", ".join(sorted(groups)) +
+            message += ("\n\nForce quit: " + ", ".join(sorted(groups)) +
                         ". Unsaved data and running games can be lost. Apps, not their previous state, "
                         "will be reopened. Plasma panel may briefly restart.")
             if unknown:
-                message += "\nClose manually: " + ", ".join(sorted(set(unknown)))
-            command += ["--warningyesnocancel",
-                        "<qt>" + html.escape(message).replace("\n", "<br/>") + "</qt>",
-                        "--yes-label", "Force quit and restore after end",
-                        "--no-label", "Retry", "--cancel-label", "Cancel"]
-            result = subprocess.run(command, check=False)
-            if result.returncode == 0:
-                prefer_amd(path)
-                close_groups(groups, path, smi_stub)
-                time.sleep(2)
-            elif result.returncode != 1:
-                return 1
-        else:
-            command += ["--warningcontinuecancel",
-                        "<qt>" + html.escape(message).replace("\n", "<br/>") + "</qt>",
-                        "--continue-label", "Retry", "--cancel-label", "Cancel"]
-            if subprocess.run(command, check=False).returncode:
-                return 1
+                message += "\nClose manually for RTX: " + ", ".join(sorted(set(unknown)))
+        message += "\n\nUse virtual GPU to keep Linux applications running (no RTX acceleration in Windows)."
+        command = [dialog, "--title", "Windows VM graphics mode", "--menu",
+                   "<qt>" + html.escape(message).replace("\n", "<br/>") + "</qt>"]
+        # Default to the non-destructive choice; force quit needs an explicit
+        # selection and still has the unsaved-data warning above.
+        command += ["virtual", "Use virtual GPU"]
+        if groups:
+            command += ["force", "Force quit and restore after end"]
+        command += ["retry", "Retry"]
+        result = subprocess.run(command, check=False, stdout=subprocess.PIPE, text=True)
+        if result.returncode:
+            return 1
+        choice = result.stdout.strip()
+        if choice == "virtual":
+            return VIRTUAL_GPU
+        if choice == "force" and groups:
+            prefer_amd(path)
+            close_groups(groups, path, smi_stub)
+            time.sleep(2)
+        elif choice != "retry":
+            return 1
 
 
 def main(args):
@@ -423,6 +524,9 @@ def main(args):
         return preflight(*rest)
     if mode == "restore":
         return restore(Path(rest[0]))
+    if mode == "restore-openrgb":
+        recover_openrgb()
+        return 0
     if mode == "hook":
         # Other hook events, including reconnect, must never veto a running VM.
         if len(rest) >= 3 and rest[1:3] in [["prepare", "begin"], ["release", "end"]]:
