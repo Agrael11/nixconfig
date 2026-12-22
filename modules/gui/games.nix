@@ -13,7 +13,17 @@ in {
     environment.systemPackages = [
       (if config.nixconfig.gamingPrime.enable then prime.wrap lutris "lutris" else lutris)
     ] ++ (with pkgs; [
-      _86box-with-roms
+      # The upstream v5.3 ROM tag differs from the hash in nixpkgs.
+      (_86box-with-roms.overrideAttrs (old: {
+        passthru = old.passthru // {
+          roms = fetchFromGitHub {
+            owner = "86Box";
+            repo = "roms";
+            rev = "18e67a370bc4c4631519d144bf5270fd82846b87";
+            hash = "sha256-eYphGHZ9WAOFvG1iFXePhIN5Bqf6gGi9BY4vJehNpL4=";
+          };
+        };
+      }))
       moonlight-qt
       protonup-qt
       mangohud
