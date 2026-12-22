@@ -13,6 +13,7 @@ in {
     environment.systemPackages = [
       (if config.nixconfig.gamingPrime.enable then prime.wrap lutris "lutris" else lutris)
     ] ++ (with pkgs; [
+      _86box-with-roms
       moonlight-qt
       protonup-qt
       mangohud
