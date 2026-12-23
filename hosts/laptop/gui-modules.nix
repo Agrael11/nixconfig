@@ -28,6 +28,7 @@
     ../../modules/gui/sddm-astronaut-theme.nix
     ../../modules/gui/services/sunshine.nix
     ../../modules/gui/services/teamviewer.nix
+    ../../modules/gui/services/rustdesk.nix
   ];
 
   # Apply the NVIDIA workaround only to OBS on this host.
